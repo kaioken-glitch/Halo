@@ -1,0 +1,30 @@
+[package]
+name = "halo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[workspace]
+resolver = "2"
+members = ["crates/lb-core", "crates/lb-design", "crates/lb-gfx", "crates/lb-ui", "crates/lb-server", "crates/lb-audio"]
+exclude = ["vendor"]
+
+[workspace.package]
+edition = "2021"
+version = "0.0.1"
+license = "MIT"
+
+[workspace.dependencies]
+iced = { version = "0.14", features = ["wgpu", "advanced", "canvas", "svg", "image", "tokio"] }
+
+[patch.crates-io]
+iced_wgpu = { path = "vendor/iced_wgpu" }
+
+[dependencies]
+iced = { workspace = true }
+lb-ui = { path = "crates/lb-ui" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

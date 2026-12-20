@@ -1,0 +1,13 @@
+[package]
+name = "lb-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iced = { workspace = true }
+lb-audio = { path = "../lb-audio" }
+lb-core = { path = "../lb-core" }
+lb-design = { path = "../lb-design" }
+lb-gfx = { path = "../lb-gfx" }
+lb-net = { path = "../lb-net" }
