@@ -16,7 +16,8 @@
 //! Env: DATABASE_URL (Supabase Postgres, session pooler), SUPABASE_URL,
 //!      SUPABASE_JWT_SECRET (only for legacy HS256 projects),
 //!      YT_DLP (binary, default "yt-dlp"), LB_DATA (default "./data"),
-//!      LB_ADDR (default 127.0.0.1:3001), LB_STREAM_CAP_MB (default 1024),
+//!      LB_ADDR (override bind address; else uses PORT on 0.0.0.0, or 127.0.0.1:3001),
+//!      LB_STREAM_CAP_MB (default 1024),
 //!      LB_DENO (full path to deno.exe, optional), LB_COOKIES (cookies.txt path, optional)
 
 mod accounts;
@@ -715,9 +716,13 @@ async fn main() -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "yt-dlp".into());
     let data = PathBuf::from(std::env::var("LB_DATA").unwrap_or_else(|_| "./data".into()));
-    let addr: SocketAddr = std::env::var("LB_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:3001".into())
-        .parse()?;
+    let addr: SocketAddr = if let Ok(explicit) = std::env::var("LB_ADDR") {
+        explicit.parse()?
+    } else if let Ok(port) = std::env::var("PORT") {
+        SocketAddr::from(([0, 0, 0, 0], port.parse::<u16>()?))
+    } else {
+        SocketAddr::from(([127, 0, 0, 1], 3001))
+    };
     let cap_mb: u64 = std::env::var("LB_STREAM_CAP_MB")
         .ok()
         .and_then(|s| s.parse().ok())
