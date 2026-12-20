@@ -1,4 +1,5 @@
 [Setup]
+SetupIconFile=assets\icons\logo-white.ico
 AppName=Halo
 AppVersion=0.1.0
 DefaultDirName={autopf}\Halo
