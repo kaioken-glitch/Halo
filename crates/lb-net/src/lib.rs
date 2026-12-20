@@ -13,6 +13,29 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use auth::{Session, SupabaseCfg};
+pub fn resolve_server_url() -> String {
+    if let Ok(v) = std::env::var("HALO_SERVER") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return v.trim_end_matches('/').to_string();
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cfg = dir.join("halo-server.txt");
+            if let Ok(s) = std::fs::read_to_string(cfg) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    return s.trim_end_matches('/').to_string();
+                }
+            }
+        }
+    }
+    option_env!("HALO_DEFAULT_SERVER")
+        .unwrap_or("http://127.0.0.1:3001")
+        .trim_end_matches('/')
+        .to_string()
+}
 
 /// Cheap-to-clone error so it can travel inside UI messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
