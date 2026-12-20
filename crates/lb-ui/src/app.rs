@@ -415,7 +415,7 @@ fn grid_cols(main_w: f32) -> usize {
 
 impl Halo {
     fn new() -> (Self, Task<Msg>) {
-        let base = std::env::var("HALO_SERVER").unwrap_or_else(|_| "http://127.0.0.1:3001".into());
+        let base = lb_net::resolve_server_url();
         let player = match Player::new(&base) {
             Ok(p) => {
                 p.set_volume(0.7);
