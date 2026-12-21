@@ -32,6 +32,7 @@ use lb_net::{
 };
 
 use crate::icons::{self, Icon};
+use crate::lava;
 
 // ---------- layout ----------
 
@@ -80,6 +81,7 @@ enum Msg {
     Forward,
     ToggleTheme,
     Frame(Instant),
+    LavaTick(Instant),
     Resized(Size),
     Genre(usize),
     TogglePlay,
@@ -240,6 +242,8 @@ struct Halo {
     search_gen: u64,
     search: SearchState,
     covers: HashMap<String, Cover>,
+    palettes: HashMap<String, lava::Palette>,
+    lava: lava::LavaState,
     lyrics: HashMap<String, LyricsState>,
     library: LibState,
     lib_polling: bool,
@@ -460,6 +464,8 @@ impl Halo {
             search_gen: 0,
             search: SearchState::Idle,
             covers: HashMap::new(),
+            palettes: HashMap::new(),
+            lava: lava::LavaState::default(),
             lyrics: HashMap::new(),
             library: LibState::Loading,
             lib_polling: false,
@@ -773,6 +779,15 @@ impl Halo {
                 self.last = Some(now);
                 self.slide.step(dt);
             }
+            Msg::LavaTick(now) => {
+                let target = self
+                    .current
+                    .as_ref()
+                    .and_then(|s| self.palettes.get(&s.cover))
+                    .copied()
+                    .unwrap_or_else(lava::default_palette);
+                self.lava.tick(now, self.playing, target);
+            }
             Msg::Resized(size) => self.win = size,
             Msg::Genre(i) => {
                 if i != self.genre {
@@ -809,7 +824,7 @@ impl Halo {
                         false
                     }
                 };
-            
+
                 if should_fire {
                     if let Some(p) = &self.player {
                         p.prefetch(&id);
@@ -1322,11 +1337,17 @@ impl Halo {
             }
             Msg::CoverLoaded(url, r) => {
                 let cover = match r {
-                    Ok(img) => Cover::Ready(image::Handle::from_rgba(
-                        img.width,
-                        img.height,
-                        img.rgba.clone(),
-                    )),
+                    Ok(img) => {
+                        self.palettes.insert(
+                            url.clone(),
+                            lava::extract_palette(&img.rgba, img.width, img.height),
+                        );
+                        Cover::Ready(image::Handle::from_rgba(
+                            img.width,
+                            img.height,
+                            img.rgba.clone(),
+                        ))
+                    }
                     Err(_) => Cover::Failed,
                 };
                 self.covers.insert(url, cover);
@@ -1335,17 +1356,28 @@ impl Halo {
         Task::none()
     }
 
+    /// ~30 fps clock for the Now Playing background. Idle (zero CPU) when the view is closed,
+    /// or when paused with no colour fade left to finish.
+    fn lava_subscription(&self) -> Subscription<Msg> {
+        if self.expanded && !self.reduce_motion && (self.playing || self.lava.fading()) {
+            iced::time::every(std::time::Duration::from_millis(33)).map(Msg::LavaTick)
+        } else {
+            Subscription::none()
+        }
+    }
+
     // Frames are requested only while the page spring is moving: zero idle CPU.
     fn subscription(&self) -> Subscription<Msg> {
         let base = Subscription::batch([
             event::listen_with(on_event),
             window::resize_events().map(|(_, size)| Msg::Resized(size)),
         ]);
-        if self.slide.is_animating() {
+        let frames = if self.slide.is_animating() {
             Subscription::batch([base, window::frames().map(Msg::Frame)])
         } else {
             base
-        }
+        };
+        Subscription::batch([frames, self.lava_subscription()])
     }
 
     fn theme(&self) -> Theme {
@@ -2927,9 +2959,10 @@ impl Halo {
     // ---------- full-screen Now Playing ----------
 
     fn now_playing(&self, t: Tokens) -> Element<'_, Msg> {
+        let acc = self.lava.accent();
         let on = |b: bool| {
             if b {
-                col(t.accent_bright)
+                acc
             } else {
                 col(t.secondary_label)
             }
@@ -3012,12 +3045,15 @@ impl Halo {
         .spacing(10);
 
         // middle: lyrics and optional queue card
-
         let mut mid = Row::new()
             .spacing(32)
             .align_y(Alignment::Center)
             .push(container(left).center_y(Length::Fill))
-            .push(container(self.lyrics_view(t)).width(Length::Fill).height(Length::Fill));
+            .push(
+                container(self.lyrics_view(t, acc))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
         if self.show_queue {
             mid = mid.push(self.queue_card(t, 340.0, Length::Fill));
         }
@@ -3062,7 +3098,28 @@ impl Halo {
                 .color(col(t.tertiary_label)),
             slider(0.0..=1.0, shown, Msg::SeekChange)
                 .step(0.001_f32)
-                .on_release(Msg::SeekRelease),
+                .on_release(Msg::SeekRelease)
+                .style(move |_: &Theme, _status: iced::widget::slider::Status| {
+                    iced::widget::slider::Style {
+                        rail: iced::widget::slider::Rail {
+                            backgrounds: (
+                                Background::Color(acc),
+                                Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.18)),
+                            ),
+                            width: 4.0,
+                            border: Border {
+                                radius: 2.0.into(),
+                                ..Border::default()
+                            },
+                        },
+                        handle: iced::widget::slider::Handle {
+                            shape: iced::widget::slider::HandleShape::Circle { radius: 6.0 },
+                            background: Background::Color(Color::WHITE),
+                            border_width: 0.0,
+                            border_color: Color::TRANSPARENT,
+                        },
+                    }
+                }),
             text(fmt_time(dur))
                 .size(11)
                 .font(body(500))
@@ -3090,11 +3147,7 @@ impl Halo {
         .style(move |_: &Theme, status: button::Status| {
             let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
-                background: Some(Background::Color(if hot {
-                    col(t.accent_bright)
-                } else {
-                    Color::WHITE
-                })),
+                background: Some(Background::Color(if hot { acc } else { Color::WHITE })),
                 text_color: Color::BLACK,
                 border: Border {
                     radius: 30.0.into(),
@@ -3127,12 +3180,7 @@ impl Halo {
         .spacing(20)
         .align_y(Alignment::Center);
         if self.repeat == Repeat::One {
-            transport = transport.push(
-                text("1")
-                    .size(12)
-                    .font(body(600))
-                    .color(col(t.accent_bright)),
-            );
+            transport = transport.push(text("1").size(12).font(body(600)).color(acc));
         }
 
         let bottom = container(
@@ -3151,15 +3199,23 @@ impl Halo {
             .width(Length::Fill)
             .height(Length::Fill);
 
+        let lava_bg = iced::widget::canvas(lava::Lava {
+            colors: self.lava.blended(),
+            phase: self.lava.phase,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
         stack![
             container(row![])
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(fill_bg(col(t.background))),
+            lava_bg,
             container(row![])
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(fill_bg(with_alpha(col(t.accent), 0.12))),
+                .style(fill_bg(with_alpha(col(t.background), 0.55))),
             page,
             self.volume_np_layer(t),
         ]
@@ -3278,7 +3334,7 @@ impl Halo {
             .into()
     }
 
-    fn lyrics_view(&self, t: Tokens) -> Element<'_, Msg> {
+    fn lyrics_view(&self, t: Tokens, accent: Color) -> Element<'_, Msg> {
         let Some(song) = &self.current else {
             return lyrics_note(t, "Nothing playing".into());
         };
@@ -3328,7 +3384,7 @@ impl Halo {
                         .size(size)
                         .font(if is_cur { display(800) } else { body(600) })
                         .color(if is_cur {
-                            col(t.accent_bright)
+                            accent
                         } else {
                             with_alpha(col(t.label), alpha)
                         }),
