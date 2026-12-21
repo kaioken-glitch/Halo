@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! lb-server: yt-dlp backed audio service + Supabase-authenticated accounts for the desktop app.
 //!
 //! Public endpoints (no sign-in; fine on localhost, add signed URLs before exposing):
@@ -6,19 +7,23 @@
 //!   GET    /api/resolve/:id               track metadata
 //!   GET    /api/stream/:id                audio bytes (Range supported). Downloads through yt-dlp
 //!                                         into a size-capped cache on first use, then serves from disk
-//!   POST   /api/prefetch/:id              warm the stream cache in the background
+//!   POST   /api/prefetch/:id              warm the stream cache in the background (one at a time)
 //!   GET    /api/playlist/:id              import a YouTube playlist (no filtering)
 //!
 //! Signed-in endpoints live in accounts.rs (Bearer <Supabase access token>):
 //!   GET /api/me, /api/playlists..., /api/recent, GET /api/library,
 //!   DELETE /api/library/:id, POST /api/download/:id
 //!
-//! Env: DATABASE_URL (Supabase Postgres, session pooler), SUPABASE_URL,
-//!      SUPABASE_JWT_SECRET (only for legacy HS256 projects),
-//!      YT_DLP (binary, default "yt-dlp"), LB_DATA (default "./data"),
+//! Env (a `.env` next to the exe is loaded first): DATABASE_URL (Supabase Postgres, session pooler),
+//!      SUPABASE_URL, SUPABASE_JWT_SECRET (only for legacy HS256 projects),
+//!      YT_DLP (binary; default: yt-dlp.exe next to this exe, then ./yt-dlp.exe, then PATH),
+//!      LB_DATA (default: <exe dir>/data in release, ./data in debug),
 //!      LB_ADDR (override bind address; else uses PORT on 0.0.0.0, or 127.0.0.1:3001),
 //!      LB_STREAM_CAP_MB (default 1024),
 //!      LB_DENO (full path to deno.exe, optional), LB_COOKIES (cookies.txt path, optional)
+//!
+//! Release builds have no console: logs go to lb-server.log and panics to lb-server-crash.log,
+//! both next to the exe.
 
 mod accounts;
 
@@ -53,6 +58,78 @@ use tower_http::{cors::CorsLayer, services::ServeFile, trace::TraceLayer};
 const RESOLVE_TTL: Duration = Duration::from_secs(60 * 60);
 /// AAC only: Symphonia (the desktop decoder) has no Opus support.
 const AUDIO_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]";
+/// Only one background prefetch at a time, so a burst of requests can't hammer YouTube.
+static PREFETCH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+// ───────────────────────────── process setup ─────────────────────────────
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
+}
+
+/// Release builds have no console, so panics would vanish. Write them next to the exe.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(dir) = exe_dir() {
+            let _ = std::fs::write(dir.join("lb-server-crash.log"), format!("{info}"));
+        }
+    }));
+}
+
+/// `.env` next to the exe first, then the working directory (for `cargo run`).
+fn load_env() {
+    if let Some(dir) = exe_dir() {
+        let _ = dotenvy::from_path(dir.join(".env"));
+    }
+    let _ = dotenvy::dotenv();
+}
+
+/// Debug: logs to the console. Release: logs to lb-server.log next to the exe (reset at 5 MB).
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "lb_server=info,tower_http=info".into());
+
+    if cfg!(debug_assertions) {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+        return;
+    }
+
+    let file = exe_dir().map(|d| d.join("lb-server.log")).and_then(|p| {
+        if std::fs::metadata(&p).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+            let _ = std::fs::remove_file(&p);
+        }
+        std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
+    });
+
+    match file {
+        Some(f) => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(f))
+            .init(),
+        None => tracing_subscriber::fmt().with_env_filter(filter).init(),
+    }
+}
+
+fn default_ytdlp() -> String {
+    if let Some(p) = exe_dir().map(|d| d.join("yt-dlp.exe")).filter(|p| p.exists()) {
+        return p.to_string_lossy().into_owned();
+    }
+    let local = PathBuf::from("yt-dlp.exe");
+    if local.exists() {
+        return local.to_string_lossy().into_owned();
+    }
+    "yt-dlp".into()
+}
+
+fn default_data_dir() -> PathBuf {
+    if cfg!(debug_assertions) {
+        return PathBuf::from("./data");
+    }
+    exe_dir()
+        .map(|d| d.join("data"))
+        .unwrap_or_else(|| PathBuf::from("./data"))
+}
 
 // ───────────────────────────── state ─────────────────────────────
 
@@ -115,14 +192,19 @@ fn bad(msg: &str) -> AppError {
 
 // ───────────────────────────── yt-dlp ─────────────────────────────
 
-/// Where deno lives: LB_DENO env, then ./deno.exe, then the winget install, then PATH.
+/// Where deno lives: LB_DENO env, then deno.exe next to this exe, then ./deno.exe,
+/// then the winget install, then PATH.
 fn deno_runtime_arg() -> String {
     if let Ok(p) = std::env::var("LB_DENO") {
         if !p.is_empty() {
             return format!("deno:{p}");
         }
     }
-    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("deno.exe")];
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir() {
+        candidates.push(dir.join("deno.exe"));
+    }
+    candidates.push(PathBuf::from("deno.exe"));
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         candidates.push(
             PathBuf::from(local)
@@ -144,6 +226,9 @@ fn deno_runtime_arg() -> String {
 async fn run_ytdlp(st: &AppState, timeout_secs: u64, args: &[&str]) -> Result<Vec<u8>> {
     let _permit = st.gate.acquire().await?;
     let mut cmd = Command::new(st.ytdlp.as_str());
+    // No console window flashing up for every yt-dlp call.
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.arg("--js-runtimes").arg(deno_runtime_arg());
     if let Ok(c) = std::env::var("LB_COOKIES") {
         if !c.is_empty() {
@@ -432,7 +517,17 @@ async fn download_to(
     run_ytdlp(
         st,
         timeout_secs,
-        &["--no-playlist", "-f", AUDIO_FORMAT, "-o", &template, &url],
+        &[
+            "--no-playlist",
+            "--no-warnings",
+            "--concurrent-fragments",
+            "4",
+            "-f",
+            AUDIO_FORMAT,
+            "-o",
+            &template,
+            &url,
+        ],
     )
     .await?;
     find_file(dir, id)
@@ -690,6 +785,8 @@ async fn prefetch(
         return Err(bad("invalid video id"));
     }
     tokio::spawn(async move {
+        // One prefetch at a time; the rest wait their turn.
+        let _slot = PREFETCH_GATE.acquire().await;
         if let Err(e) = ensure_cached(&st, &id).await {
             tracing::warn!("prefetch {id} failed: {e:#}");
         }
@@ -701,21 +798,19 @@ async fn prefetch(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Loads .env from the working directory (ignored if there isn't one).
-    let _ = dotenvy::dotenv();
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "lb_server=info,tower_http=info".into()),
-        )
-        .init();
+    install_panic_hook();
+    load_env();
+    init_logging();
 
     let ytdlp = std::env::var("YT_DLP")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "yt-dlp".into());
-    let data = PathBuf::from(std::env::var("LB_DATA").unwrap_or_else(|_| "./data".into()));
+        .unwrap_or_else(default_ytdlp);
+    let data = std::env::var("LB_DATA")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
     let addr: SocketAddr = if let Ok(explicit) = std::env::var("LB_ADDR") {
         explicit.parse()?
     } else if let Ok(port) = std::env::var("PORT") {
@@ -770,7 +865,8 @@ async fn main() -> Result<()> {
         active: Arc::new(std::sync::Mutex::new(HashSet::new())),
         resolved: Arc::new(Mutex::new(HashMap::new())),
         inflight: Arc::new(Mutex::new(HashMap::new())),
-        gate: Arc::new(Semaphore::new(4)),
+        // At most 2 yt-dlp processes at once, to avoid tripping YouTube's rate limits.
+        gate: Arc::new(Semaphore::new(2)),
     };
 
     match run_ytdlp(&st, 15, &["--version"]).await {

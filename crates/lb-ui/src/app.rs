@@ -243,6 +243,8 @@ struct Halo {
     lyrics: HashMap<String, LyricsState>,
     library: LibState,
     lib_polling: bool,
+    pending_prefetch: Option<(String, std::time::Instant)>,
+    last_prefetched_id: Option<String>,
     // account
     signed_in: bool,
     profile: Option<Profile>,
@@ -461,6 +463,8 @@ impl Halo {
             lyrics: HashMap::new(),
             library: LibState::Loading,
             lib_polling: false,
+            pending_prefetch: None,
+            last_prefetched_id: None,
             signed_in: false,
             profile: None,
             auth_signup: false,
@@ -794,8 +798,24 @@ impl Halo {
                 }
             }
             Msg::Hover(id) => {
-                if let Some(p) = &self.player {
-                    p.prefetch(&id);
+                let now = std::time::Instant::now();
+                let should_fire = match &self.pending_prefetch {
+                    Some((prev_id, at)) if prev_id == &id => {
+                        at.elapsed() >= std::time::Duration::from_millis(600)
+                            && self.last_prefetched_id.as_deref() != Some(id.as_str())
+                    }
+                    _ => {
+                        self.pending_prefetch = Some((id.clone(), now));
+                        false
+                    }
+                };
+            
+                if should_fire {
+                    if let Some(p) = &self.player {
+                        p.prefetch(&id);
+                        self.last_prefetched_id = Some(id);
+                    }
+                    self.pending_prefetch = None;
                 }
             }
             Msg::Tick => {
