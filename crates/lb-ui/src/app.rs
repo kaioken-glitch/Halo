@@ -143,6 +143,14 @@ enum Msg {
     NewPlaylistName(String),
     CreatePlaylist,
     ToggleNewPlaylist,
+    SetDark(bool),
+    ToggleReduceMotion,
+    TogglePreload,
+    SetRepeat(u8),
+    SetStart(Route),
+    ConfirmClearDownloads(bool),
+    ClearDownloads,
+    DownloadsCleared(bool),
     DeletePlaylist(String),
     OpenPlaylist(String),
     ClosePlaylist,
@@ -272,6 +280,11 @@ struct Halo {
     open_playlist: Option<String>,
     new_playlist: String,
     naming_playlist: bool,
+    preload: bool,
+    start_route: Route,
+    confirm_clear: bool,
+    clearing: bool,
+    clear_failed: bool,
     featured: Vec<RemotePlaylist>,
     open_featured: Option<String>,
     featured_note: Option<String>,
@@ -497,21 +510,32 @@ impl Halo {
             open_playlist: None,
             new_playlist: String::new(),
             naming_playlist: false,
+            preload: true,
+            start_route: Route::Home,
+            confirm_clear: false,
+            clearing: false,
+            clear_failed: false,
             featured: Vec::new(),
             open_featured: None,
             featured_note: None,
             picker: None,
             recent: RecentState::Loading,
-            logo_white: image::Handle::from_bytes(&include_bytes!("../../../assets/logo-white.png")[..]),
-            logo_black: image::Handle::from_bytes(&include_bytes!("../../../assets/logo-black.png")[..]),
+            logo_white: image::Handle::from_bytes(
+                &include_bytes!("../../../assets/logo-white.png")[..],
+            ),
+            logo_black: image::Handle::from_bytes(
+                &include_bytes!("../../../assets/logo-black.png")[..],
+            ),
             reduce_motion: false,
         };
         // A refresh token in the keychain means we were signed in last time.
         app.signed_in = app.net.session().is_some();
+        app.apply_prefs();
         let mut boot = vec![app.ping(), app.load_shelves(), app.load_featured()];
         if app.signed_in {
             boot.push(app.account_tasks());
         }
+        boot.push(app.on_enter());
         let boot = Task::batch(boot);
         (app, boot)
     }
@@ -602,7 +626,13 @@ impl Halo {
     fn display_name(&self) -> Option<String> {
         self.profile
             .as_ref()
-            .map(|p| p.display_name.split_whitespace().next().unwrap_or("").to_string())
+            .map(|p| {
+                p.display_name
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
             .filter(|s| !s.is_empty())
     }
 
@@ -753,7 +783,78 @@ impl Halo {
         }
     }
 
+    fn apply_prefs(&mut self) {
+        let Some(text) = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+            return;
+        };
+        for (key, v) in text.lines().filter_map(|l| l.split_once('=')) {
+            let on = v == "1";
+            match key {
+                "dark" => self.mode = if on { Mode::Dark } else { Mode::Light },
+                "reduce_motion" => self.reduce_motion = on,
+                "preload" => self.preload = on,
+                "shuffle" => self.shuffle = on,
+                "repeat" => self.repeat = repeat_from(v.parse().unwrap_or(0)),
+                "volume" => self.volume = v.parse::<f32>().unwrap_or(70.0).clamp(0.0, 100.0),
+                "start" => {
+                    self.start_route = match v {
+                        "library" => Route::Library,
+                        "playlists" => Route::Playlists,
+                        _ => Route::Home,
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.queue.set_shuffle(self.shuffle);
+        self.queue.set_repeat(self.repeat);
+        if let Some(p) = &self.player {
+            p.set_volume(self.volume / 100.0);
+        }
+        self.history = History::new(self.start_route);
+    }
+
+    fn prefs_text(&self) -> String {
+        format!(
+            "dark={}\nreduce_motion={}\npreload={}\nshuffle={}\nrepeat={}\nvolume={}\nstart={}\n",
+            matches!(self.mode, Mode::Dark) as u8,
+            self.reduce_motion as u8,
+            self.preload as u8,
+            self.shuffle as u8,
+            match self.repeat {
+                Repeat::Off => 0,
+                Repeat::All => 1,
+                Repeat::One => 2,
+            },
+            self.volume,
+            match self.start_route {
+                Route::Library => "library",
+                Route::Playlists => "playlists",
+                _ => "home",
+            },
+        )
+    }
+
+    /// Runs the message, then writes preferences if any of them changed.
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let before = self.prefs_text();
+        let released = matches!(msg, Msg::VolumeRelease);
+        let task = self.handle(msg);
+        let after = self.prefs_text();
+        if released || (after != before && !self.volume_drag) {
+            if let Some(p) = prefs_path() {
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = std::fs::write(p, after) {
+                    eprintln!("couldn't save preferences: {e}");
+                }
+            }
+        }
+        task
+    }
+
+    fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Go(route) => {
                 // Search lives on Home (the search bar), so Search just goes there.
@@ -837,6 +938,9 @@ impl Halo {
                 }
             }
             Msg::Hover(id) => {
+                if !self.preload {
+                    return Task::none();
+                }
                 let now = std::time::Instant::now();
                 let should_fire = match &self.pending_prefetch {
                     Some((prev_id, at)) if prev_id == &id => {
@@ -1185,6 +1289,40 @@ impl Halo {
             },
             Msg::NewPlaylistName(v) => self.new_playlist = v,
             Msg::ToggleNewPlaylist => self.naming_playlist = !self.naming_playlist,
+            Msg::SetDark(dark) => self.mode = if dark { Mode::Dark } else { Mode::Light },
+            Msg::ToggleReduceMotion => self.reduce_motion = !self.reduce_motion,
+            Msg::TogglePreload => self.preload = !self.preload,
+            Msg::SetRepeat(n) => {
+                self.repeat = repeat_from(n);
+                self.queue.set_repeat(self.repeat);
+            }
+            Msg::SetStart(r) => self.start_route = r,
+            Msg::ConfirmClearDownloads(on) => self.confirm_clear = on,
+            Msg::ClearDownloads => {
+                let ids: Vec<String> = match &self.library {
+                    LibState::Ready(v) => v.iter().map(|l| l.song.youtube_id.clone()).collect(),
+                    _ => Vec::new(),
+                };
+                self.confirm_clear = false;
+                self.clearing = true;
+                self.clear_failed = false;
+                let c = self.net.clone();
+                return Task::perform(
+                    async move {
+                        let mut ok = true;
+                        for id in ids {
+                            ok &= c.delete(&id).await.is_ok();
+                        }
+                        ok
+                    },
+                    Msg::DownloadsCleared,
+                );
+            }
+            Msg::DownloadsCleared(ok) => {
+                self.clearing = false;
+                self.clear_failed = !ok;
+                return self.load_library();
+            }
             Msg::CreatePlaylist => {
                 let name = self.new_playlist.trim().to_string();
                 if name.is_empty() {
@@ -1206,10 +1344,7 @@ impl Halo {
                     self.open_playlist = None;
                 }
                 let c = self.net.clone();
-                return Task::perform(
-                    async move { c.delete_playlist(&id).await },
-                    Msg::PlaylistOp,
-                );
+                return Task::perform(async move { c.delete_playlist(&id).await }, Msg::PlaylistOp);
             }
             Msg::OpenPlaylist(id) => self.open_playlist = Some(id),
             Msg::ClosePlaylist => self.open_playlist = None,
@@ -1533,9 +1668,7 @@ impl Halo {
             Mode::Dark => &self.logo_white,
             Mode::Light => &self.logo_black,
         };
-        let logo = image(mark.clone())
-            .width(LOGO_W * 1.4)
-            .height(LOGO_H * 1.4);
+        let logo = image(mark.clone()).width(LOGO_W * 1.4).height(LOGO_H * 1.4);
 
         let email = text_input("Email", &self.auth_email)
             .on_input(Msg::AuthEmail)
@@ -1712,14 +1845,27 @@ impl Halo {
             }
         }
 
-        let n = list.len();
-        let mut top = Row::new().spacing(10).align_y(Alignment::Center).push(
-            text("Your playlists")
-                .size(18)
-                .font(display(800))
-                .color(col(t.label)),
-        );
-        top = top.push(gap(Length::Fill, Length::Shrink));
+        let mut page = Column::new().spacing(32);
+        if let Some(first) = self.featured.first() {
+            page = page.push(self.spotlight(t, first));
+        }
+        if self.featured.len() > 1 {
+            let mut grid = Column::new().spacing(22);
+            for chunk in self.featured[1..].chunks(grid_cols(main_w)) {
+                let mut r = Row::new().spacing(GUT);
+                for pl in chunk {
+                    r = r.push(self.featured_card(t, pl));
+                }
+                grid = grid.push(r);
+            }
+            page = page.push(column![section_title(t, "More to explore"), grid].spacing(14));
+        }
+
+        let mut top = Row::new()
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .push(section_title(t, "Your playlists"))
+            .push(gap(Length::Fill, Length::Shrink));
         if self.naming_playlist {
             top = top
                 .push(
@@ -1739,51 +1885,47 @@ impl Halo {
                 ))
                 .push(outline_button(t, "Cancel", Some(Msg::ToggleNewPlaylist)));
         } else {
-            top = top.push(accent_button(t, "New playlist", Some(Msg::ToggleNewPlaylist)));
+            top = top.push(outline_button(
+                t,
+                "New playlist",
+                Some(Msg::ToggleNewPlaylist),
+            ));
         }
 
-        let cols = grid_cols(main_w);
-        let mut grid = Column::new().spacing(22);
-        if n == 0 {
-            let tile = button(
-                container(
-                    column![
-                        text("+").size(34).color(col(t.accent_bright)),
-                        text("Create a playlist")
-                            .size(ty::CALLOUT.size)
-                            .font(body(600))
-                            .color(col(t.label)),
-                    ]
-                    .spacing(4)
-                    .align_x(Alignment::Center),
-                )
-                .center(Length::Fixed(TILE))
-                .style(card_style(rgba(t.surface), rgba(t.separator), 18.0)),
-            )
-            .padding(0)
-            .style(|_: &Theme, _: button::Status| button::Style::default())
-            .on_press(Msg::ToggleNewPlaylist);
-            grid = grid.push(tile);
-        } else {
-            for chunk in list.chunks(cols) {
-                let mut r = Row::new().spacing(GUT);
-                for pl in chunk {
-                    r = r.push(self.playlist_card(t, pl));
-                }
-                grid = grid.push(r);
-            }
+        let mut mine = Column::new().spacing(14).push(top);
+        if list.is_empty() {
+            mine = mine.push(
+                text("Make one, then tap + on any song to add it.")
+                    .size(ty::CALLOUT.size)
+                    .font(body(400))
+                    .color(col(t.secondary_label)),
+            );
         }
-        column![column![top, grid].spacing(14), self.browse(t, main_w)]
-            .spacing(32)
+        for chunk in list.chunks(grid_cols(main_w)) {
+            let mut r = Row::new().spacing(GUT);
+            for pl in chunk {
+                r = r.push(self.playlist_card(t, pl));
+            }
+            mine = mine.push(r);
+        }
+        page.push(mine).into()
+    }
+
+    /// Wide banner for the first featured playlist.
+    fn spotlight<'a>(&'a self, t: Tokens, pl: &'a RemotePlaylist) -> Element<'a, Msg> {
+        let actions = row![
+            accent_button(t, "Play", Some(Msg::PlayFeatured(pl.id.clone(), 0))),
+            outline_button(t, "View songs", Some(Msg::OpenFeatured(pl.id.clone()))),
+        ];
+        container(self.hero(t, pl, actions))
+            .width(Length::Fill)
+            .padding(20)
+            .style(card_style(rgba(t.surface), rgba(t.separator), 22.0))
             .into()
     }
 
     fn playlist_card(&self, t: Tokens, pl: &RemotePlaylist) -> Element<'_, Msg> {
-        let art: Element<'_, Msg> = match pl
-            .songs
-            .first()
-            .and_then(|s| self.covers.get(&s.cover))
-        {
+        let art: Element<'_, Msg> = match pl.songs.first().and_then(|s| self.covers.get(&s.cover)) {
             Some(Cover::Ready(h)) => image(h.clone())
                 .width(TILE)
                 .height(TILE)
@@ -1814,8 +1956,7 @@ impl Halo {
         .padding(pad(10.0, 2.0, 0.0, 2.0));
 
         let del = button(
-            container(icons::icon(Icon::Trash, 14.0, col(t.tertiary_label)))
-                .center(Length::Fill),
+            container(icons::icon(Icon::Trash, 14.0, col(t.tertiary_label))).center(Length::Fill),
         )
         .width(28)
         .height(28)
@@ -1887,10 +2028,7 @@ impl Halo {
         ]
         .spacing(8)
         .width(Length::Fill);
-        row![art, info]
-            .spacing(24)
-            .align_y(Alignment::End)
-            .into()
+        row![art, info].spacing(24).align_y(Alignment::End).into()
     }
 
     fn playlist_detail<'a>(&'a self, t: Tokens, pl: &'a RemotePlaylist) -> Element<'a, Msg> {
@@ -1901,7 +2039,11 @@ impl Halo {
                 "Play all",
                 (n > 0).then(|| Msg::PlayPlaylist(pl.id.clone(), 0)),
             ),
-            outline_button(t, "Delete playlist", Some(Msg::DeletePlaylist(pl.id.clone()))),
+            outline_button(
+                t,
+                "Delete playlist",
+                Some(Msg::DeletePlaylist(pl.id.clone()))
+            ),
         ];
         let body_el: Element<'_, Msg> = if n == 0 {
             text("Empty. Tap + on any song to add it here.")
@@ -1996,7 +2138,10 @@ impl Halo {
                     button(text("\u{00D7}").size(16).color(col(t.tertiary_label)))
                         .padding(pad(2.0, 10.0, 2.0, 10.0))
                         .style(ghost(t))
-                        .on_press(Msg::RemoveFromPlaylist(id.to_string(), s.youtube_id.clone())),
+                        .on_press(Msg::RemoveFromPlaylist(
+                            id.to_string(),
+                            s.youtube_id.clone(),
+                        )),
                 );
             }
             rows = rows.push(line);
@@ -2005,33 +2150,6 @@ impl Halo {
     }
 
     // ---------- featured ----------
-
-    fn browse(&self, t: Tokens, main_w: f32) -> Element<'_, Msg> {
-        let heading = text("Featured")
-            .size(18)
-            .font(display(800))
-            .color(col(t.label));
-        if self.featured.is_empty() {
-            return column![
-                heading,
-                text("Playlists are being put together. Check back in a few minutes.")
-                    .size(ty::CALLOUT.size)
-                    .font(body(400))
-                    .color(col(t.secondary_label)),
-            ]
-            .spacing(10)
-            .into();
-        }
-        let mut grid = Column::new().spacing(22);
-        for chunk in self.featured.chunks(grid_cols(main_w)) {
-            let mut r = Row::new().spacing(GUT);
-            for pl in chunk {
-                r = r.push(self.featured_card(t, pl));
-            }
-            grid = grid.push(r);
-        }
-        column![heading, grid].spacing(14).into()
-    }
 
     fn featured_card(&self, t: Tokens, pl: &RemotePlaylist) -> Element<'_, Msg> {
         let art: Element<'_, Msg> = match pl.songs.first().and_then(|s| self.covers.get(&s.cover)) {
@@ -2068,7 +2186,11 @@ impl Halo {
         let actions = row![
             accent_button(t, "Play all", Some(Msg::PlayFeatured(pl.id.clone(), 0))),
             outline_button(t, "Save", Some(Msg::SaveFeatured(pl.id.clone()))),
-            outline_button(t, "Download all", Some(Msg::DownloadFeatured(pl.id.clone()))),
+            outline_button(
+                t,
+                "Download all",
+                Some(Msg::DownloadFeatured(pl.id.clone()))
+            ),
         ];
         let mut page = column![self.hero(t, pl, actions)].spacing(18);
         if let Some(note) = &self.featured_note {
@@ -2079,14 +2201,9 @@ impl Halo {
                     .color(col(t.accent_bright)),
             );
         }
-        page.push(self.track_rows(
-            t,
-            &pl.songs,
-            |i| Msg::PlayFeatured(pl.id.clone(), i),
-            None,
-        ))
-        .width(Length::Fill)
-        .into()
+        page.push(self.track_rows(t, &pl.songs, |i| Msg::PlayFeatured(pl.id.clone(), i), None))
+            .width(Length::Fill)
+            .into()
     }
 
     fn featured_by_id(&self, id: &str) -> Option<&RemotePlaylist> {
@@ -2163,12 +2280,10 @@ impl Halo {
         .align_y(Alignment::Center);
 
         let h = (n as f32 * 40.0).clamp(40.0, 240.0);
-        let card = container(
-            column![head, scrollable(list).height(Length::Fixed(h))].spacing(12),
-        )
-        .width(320)
-        .padding(16)
-        .style(card_style(col(t.background), rgba(t.separator), 16.0));
+        let card = container(column![head, scrollable(list).height(Length::Fixed(h))].spacing(12))
+            .width(320)
+            .padding(16)
+            .style(card_style(col(t.background), rgba(t.separator), 16.0));
 
         mouse_area(
             container(mouse_area(card).on_press(Msg::Noop))
@@ -2228,7 +2343,7 @@ impl Halo {
     // ---------- settings / profile ----------
 
     fn settings_page(&self, t: Tokens, main_w: f32) -> Element<'_, Msg> {
-        let w = (main_w - 56.0).clamp(240.0, 720.0);
+        let w = (main_w - 56.0).clamp(240.0, 1100.0);
         let (name, username, email) = match &self.profile {
             Some(p) => (
                 p.display_name.clone(),
@@ -2265,10 +2380,7 @@ impl Halo {
             .into(),
         };
         let ident = column![
-            text(name)
-                .size(22)
-                .font(display(800))
-                .color(col(t.label)),
+            text(name).size(22).font(display(800)).color(col(t.label)),
             text(username)
                 .size(ty::CALLOUT.size)
                 .font(body(500))
@@ -2293,66 +2405,166 @@ impl Halo {
         .padding(20)
         .style(card_style(rgba(t.surface), rgba(t.separator), 16.0));
 
-        let theme_label = match self.mode {
-            Mode::Dark => "Switch to light",
-            Mode::Light => "Switch to dark",
+        let dark = matches!(self.mode, Mode::Dark);
+        let appearance = panel(
+            t,
+            "Appearance",
+            vec![
+                pref(
+                    t,
+                    "Theme",
+                    "Colours used across the app",
+                    segmented(
+                        t,
+                        vec![
+                            ("Dark", dark, Msg::SetDark(true)),
+                            ("Light", !dark, Msg::SetDark(false)),
+                        ],
+                    ),
+                ),
+                pref(
+                    t,
+                    "Reduce motion",
+                    "Calmer transitions and backgrounds",
+                    switch(t, self.reduce_motion, Msg::ToggleReduceMotion),
+                ),
+            ],
+        );
+        let start =
+            |label: &'static str, r: Route| (label, self.start_route == r, Msg::SetStart(r));
+        let general = panel(
+            t,
+            "General",
+            vec![pref(
+                t,
+                "Open on",
+                "First page at launch",
+                segmented(
+                    t,
+                    vec![
+                        start("Home", Route::Home),
+                        start("Library", Route::Library),
+                        start("Playlists", Route::Playlists),
+                    ],
+                ),
+            )],
+        );
+        let rep =
+            |label: &'static str, r: Repeat, n: u8| (label, self.repeat == r, Msg::SetRepeat(n));
+        let volume = slider(0.0..=100.0, self.volume, Msg::Volume)
+            .on_release(Msg::VolumeRelease)
+            .width(Length::Fixed(150.0))
+            .style(accent_slider(t, 4.0));
+        let playback = panel(
+            t,
+            "Playback",
+            vec![
+                pref(t, "Volume", "Remembered between launches", volume.into()),
+                pref(
+                    t,
+                    "Shuffle",
+                    "Play the queue in random order",
+                    switch(t, self.shuffle, Msg::ToggleShuffle),
+                ),
+                pref(
+                    t,
+                    "Repeat",
+                    "What happens at the end",
+                    segmented(
+                        t,
+                        vec![
+                            rep("Off", Repeat::Off, 0),
+                            rep("All", Repeat::All, 1),
+                            rep("One", Repeat::One, 2),
+                        ],
+                    ),
+                ),
+                pref(
+                    t,
+                    "Preload on hover",
+                    "Faster starts, uses more data",
+                    switch(t, self.preload, Msg::TogglePreload),
+                ),
+            ],
+        );
+
+        let (count, bytes) = match &self.library {
+            LibState::Ready(v) => (v.len(), v.iter().map(|l| l.bytes).sum::<u64>()),
+            _ => (0, 0),
         };
-        let value = |s: String| {
-            text(s)
-                .size(ty::CALLOUT.size)
-                .font(body(500))
-                .color(col(t.secondary_label))
+        let summary = if self.clearing {
+            "Removing\u{2026}".to_string()
+        } else if self.clear_failed {
+            "Some songs couldn't be removed".to_string()
+        } else {
+            match &self.library {
+                LibState::Ready(_) => format!("{count} songs, {}", fmt_bytes(bytes)),
+                LibState::Loading => "Loading\u{2026}".to_string(),
+                _ => "Couldn't load downloads".to_string(),
+            }
         };
-        let section = |title: &str, rows: Column<'static, Msg>| -> Element<'static, Msg> {
-            column![
-                text(title.to_string())
-                    .size(ty::CALLOUT.size)
-                    .font(body(600))
-                    .color(col(t.secondary_label)),
-                container(rows)
-                    .width(Length::Fill)
-                    .padding(pad(2.0, 0.0, 2.0, 0.0))
-                    .style(card_style(rgba(t.surface), rgba(t.separator), 14.0)),
+        let control: Element<'_, Msg> = if self.confirm_clear {
+            row![
+                outline_button(t, "Cancel", Some(Msg::ConfirmClearDownloads(false))),
+                accent_button(t, "Yes, remove all", Some(Msg::ClearDownloads)),
             ]
             .spacing(8)
             .into()
-        };
-        let rule = || {
-            container(
-                container(gap(Length::Fill, Length::Fixed(1.0)))
-                    .style(fill_bg(rgba(t.separator))),
+        } else {
+            outline_button(
+                t,
+                "Remove all",
+                (count > 0 && !self.clearing).then_some(Msg::ConfirmClearDownloads(true)),
             )
-            .padding(pad(0.0, 16.0, 0.0, 16.0))
         };
-        let status = match self.server_ok {
-            Some(true) => "Online",
-            Some(false) => "Offline",
-            None => "Checking\u{2026}",
-        };
-        let appearance = column![setting_row(
+        let downloads = panel(
             t,
-            "Theme",
-            outline_button(t, theme_label, Some(Msg::ToggleTheme)),
-        )];
-        let about = column![
-            setting_row(t, "Server", value(self.net.base().to_string())),
-            rule(),
-            setting_row(t, "Connection", value(status.to_string())),
-            rule(),
-            setting_row(t, "Version", value(env!("CARGO_PKG_VERSION").to_string())),
-        ];
+            "Downloads",
+            vec![pref(t, "Saved songs", &summary, control)],
+        );
 
-        container(
-            column![
-                header,
-                section("Appearance", appearance),
-                section("About", about),
+        let sections: Element<'_, Msg> = if main_w > 960.0 {
+            row![
+                column![playback, downloads].spacing(24).width(Length::Fill),
+                column![appearance, general].spacing(24).width(Length::Fill),
             ]
             .spacing(24)
-            .width(Length::Fill),
+            .into()
+        } else {
+            column![playback, appearance, general, downloads]
+                .spacing(24)
+                .into()
+        };
+
+        let (dot, status) = match self.server_ok {
+            Some(true) => (col(t.accent), "Server online"),
+            Some(false) => (Color::from_rgb8(0xF8, 0x71, 0x71), "Server offline"),
+            None => (col(t.tertiary_label), "Checking server"),
+        };
+        let footer = container(
+            row![
+                container(row![])
+                    .width(7)
+                    .height(7)
+                    .style(fill_dot(dot, 3.5)),
+                text(format!(
+                    "{status}  \u{00B7}  {}  \u{00B7}  {APP_NAME} {}",
+                    self.net.base(),
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .size(ty::CAPTION.size)
+                .font(body(400))
+                .color(col(t.tertiary_label)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         )
-        .width(w)
-        .into()
+        .center_x(Length::Fill);
+
+        column![header, sections, footer]
+            .spacing(24)
+            .width(Length::Fixed(w.min(1100.0)))
+            .into()
     }
 
     // ---------- floating sidebar ----------
@@ -2415,12 +2627,7 @@ impl Halo {
             .style(fill_dot(col(t.accent), 13.0))
             .into(),
         };
-        let settings = sidebar_item(
-            Route::Settings,
-            current == Route::Settings,
-            Some(avatar),
-            t,
-        );
+        let settings = sidebar_item(Route::Settings, current == Route::Settings, Some(avatar), t);
 
         let content = column![
             header,
@@ -2636,7 +2843,7 @@ impl Halo {
         } else if !self.detail_open() {
             // Compact header; an open playlist has its own hero instead.
             let sub = if route == Route::Settings {
-                text("Your account and how the app looks.")
+                text("Your account and preferences.")
                     .size(ty::BODY.size)
                     .font(body(400))
                     .color(with_alpha(col(t.secondary_label), p))
@@ -3050,7 +3257,7 @@ impl Halo {
             return Task::none();
         }
         match self.history.current() {
-            Route::Library => self.load_library(),
+            Route::Library | Route::Settings => self.load_library(),
             Route::Playlists => Task::batch([self.load_playlists(), self.load_featured()]),
             Route::Recent => self.load_recent(),
             _ => Task::none(),
@@ -3330,13 +3537,7 @@ impl Halo {
         let (name, artist) = split_title(&name, &artist);
         let left = column![
             art,
-            container(
-                text(name)
-                    .size(24)
-                    .font(display(800))
-                    .color(col(t.label)),
-            )
-            .width(340),
+            container(text(name).size(24).font(display(800)).color(col(t.label)),).width(340),
             text(artist)
                 .size(14)
                 .font(body(400))
@@ -3485,13 +3686,9 @@ impl Halo {
         }
 
         let bottom = container(
-            column![
-                vol_row,
-                seek,
-                container(transport).center_x(Length::Fill)
-            ]
-            .spacing(14)
-            .width(Length::Fill),
+            column![vol_row, seek, container(transport).center_x(Length::Fill)]
+                .spacing(14)
+                .width(Length::Fill),
         )
         .padding(pad(8.0, 56.0, 28.0, 56.0))
         .width(Length::Fill);
@@ -3588,7 +3785,11 @@ impl Halo {
             .width(220)
             .padding(pad(14.0, 16.0, 12.0, 16.0))
             .style(move |_: &Theme| container::Style {
-                background: Some(Background::Color(mix(col(t.background), col(t.label), 0.07))),
+                background: Some(Background::Color(mix(
+                    col(t.background),
+                    col(t.label),
+                    0.07,
+                ))),
                 border: Border {
                     color: with_alpha(col(t.accent), 0.30),
                     width: 1.0,
@@ -4217,25 +4418,142 @@ fn outline_button<'a>(t: Tokens, label: &str, msg: Option<Msg>) -> Element<'a, M
     .into()
 }
 
-fn setting_row<'a>(
-    t: Tokens,
-    label: &str,
-    right: impl Into<Element<'a, Msg>>,
-) -> Element<'a, Msg> {
-    container(
-        row![
-            text(label.to_string())
-                .size(ty::BODY.size)
-                .font(body(500))
-                .color(col(t.label)),
-            gap(Length::Fill, Length::Shrink),
-            right.into(),
-        ]
-        .align_y(Alignment::Center),
-    )
+fn prefs_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("halo").join("prefs.txt"))
+}
+
+fn repeat_from(n: u8) -> Repeat {
+    match n {
+        1 => Repeat::All,
+        2 => Repeat::One,
+        _ => Repeat::Off,
+    }
+}
+
+fn section_title<'a>(t: Tokens, label: &str) -> Element<'a, Msg> {
+    text(label.to_string())
+        .size(18)
+        .font(display(800))
+        .color(col(t.label))
+        .into()
+}
+
+/// Titled card holding a stack of preference rows, split by hairlines.
+fn panel<'a>(t: Tokens, title: &str, rows: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+    let mut list = Column::new();
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            list = list.push(
+                container(
+                    container(gap(Length::Fill, Length::Fixed(1.0)))
+                        .style(fill_bg(rgba(t.separator))),
+                )
+                .padding(pad(0.0, 16.0, 0.0, 16.0)),
+            );
+        }
+        list = list.push(r);
+    }
+    column![
+        section_title(t, title),
+        container(list).width(Length::Fill).style(card_style(
+            rgba(t.surface),
+            rgba(t.separator),
+            16.0
+        )),
+    ]
+    .spacing(10)
     .width(Length::Fill)
-    .padding(pad(12.0, 16.0, 12.0, 16.0))
     .into()
+}
+
+fn pref<'a>(t: Tokens, title: &str, sub: &str, control: Element<'a, Msg>) -> Element<'a, Msg> {
+    row![
+        column![
+            text(title.to_string())
+                .size(ty::BODY.size)
+                .font(body(600))
+                .color(col(t.label)),
+            text(sub.to_string())
+                .size(ty::CAPTION.size)
+                .font(body(400))
+                .color(col(t.secondary_label)),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        control,
+    ]
+    .spacing(12)
+    .padding(pad(14.0, 16.0, 14.0, 16.0))
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn switch<'a>(t: Tokens, on: bool, msg: Msg) -> Element<'a, Msg> {
+    let knob = container(row![])
+        .width(20)
+        .height(20)
+        .style(fill_dot(Color::WHITE, 10.0));
+    let track = if on {
+        col(t.accent)
+    } else {
+        with_alpha(col(t.tertiary_label), 0.45)
+    };
+    let side = if on {
+        pad(3.0, 3.0, 3.0, 21.0)
+    } else {
+        pad(3.0, 21.0, 3.0, 3.0)
+    };
+    button(container(knob).padding(side))
+        .padding(0)
+        .style(move |_: &Theme, _: button::Status| button::Style {
+            background: Some(Background::Color(track)),
+            border: Border {
+                radius: 13.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        })
+        .on_press(msg)
+        .into()
+}
+
+fn segmented<'a>(t: Tokens, options: Vec<(&'static str, bool, Msg)>) -> Element<'a, Msg> {
+    let mut r = Row::new().spacing(2);
+    for (label, active, msg) in options {
+        let ink = if active { Color::BLACK } else { col(t.label) };
+        let bg = if active {
+            col(t.accent)
+        } else {
+            Color::TRANSPARENT
+        };
+        r = r.push(
+            button(
+                text(label)
+                    .size(ty::CALLOUT.size)
+                    .font(body(600))
+                    .color(ink),
+            )
+            .padding(pad(6.0, 12.0, 6.0, 12.0))
+            .style(move |_: &Theme, _: button::Status| button::Style {
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    radius: 9999.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            })
+            .on_press(msg),
+        );
+    }
+    container(r)
+        .padding(3)
+        .style(card_style(rgba(t.fill), Color::TRANSPARENT, 9999.0))
+        .into()
 }
 
 fn window_controls<'a>(t: Tokens) -> Element<'a, Msg> {
@@ -4339,4 +4657,4 @@ pub fn run() -> iced::Result {
         .subscription(Halo::subscription)
         .theme(Halo::theme)
         .run()
-}
+}
