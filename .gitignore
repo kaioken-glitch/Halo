@@ -27,3 +27,6 @@ desktop.ini
 
 # Local release packaging
 /dist/
+
+data/cache/
+release/
