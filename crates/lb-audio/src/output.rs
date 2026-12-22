@@ -24,11 +24,15 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
+use crate::dsp::Dsp;
+
 struct Shared {
     /// Interleaved f32 samples at the device rate and channel count.
     buf: Mutex<VecDeque<f32>>,
     playing: AtomicBool,
     volume: AtomicU32,
+    eq: [AtomicU32; 5],
+    normalize: AtomicBool,
     played_frames: AtomicU64,
     start_ms: AtomicU64,
     duration_ms: AtomicU64,
@@ -48,15 +52,43 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Player {
     shared: Arc<Shared>,
     base: String,
+    /// Dropping this ends the stream thread, releasing the device.
+    _keep_open: mpsc::Sender<()>,
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // Stops any decode thread still feeding this player.
+        self.stop();
+    }
+}
+
+/// Names of the available output devices.
+pub fn output_devices() -> Vec<String> {
+    cpal::default_host()
+        .output_devices()
+        .map(|list| list.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default()
 }
 
 impl Player {
     pub fn new(server: &str) -> Result<Self, String> {
+        Self::with_device(server, None)
+    }
+
+    /// `None`, or a device that has been unplugged, means the system default.
+    pub fn with_device(server: &str, device_name: Option<String>) -> Result<Self, String> {
+        let (keep_tx, keep_rx) = mpsc::channel::<()>();
         let (tx, rx) = mpsc::channel::<Result<Arc<Shared>, String>>();
         // The cpal stream is not Send, so it lives on its own thread for the app's lifetime.
         std::thread::spawn(move || {
             let host = cpal::default_host();
-            let Some(device) = host.default_output_device() else {
+            let named = device_name.and_then(|want| {
+                host.output_devices()
+                    .ok()?
+                    .find(|d| d.name().is_ok_and(|n| n == want))
+            });
+            let Some(device) = named.or_else(|| host.default_output_device()) else {
                 let _ = tx.send(Err("no audio output device found".into()));
                 return;
             };
@@ -71,6 +103,8 @@ impl Player {
                 buf: Mutex::new(VecDeque::new()),
                 playing: AtomicBool::new(false),
                 volume: AtomicU32::new(1.0f32.to_bits()),
+                eq: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+                normalize: AtomicBool::new(false),
                 played_frames: AtomicU64::new(0),
                 start_ms: AtomicU64::new(0),
                 duration_ms: AtomicU64::new(0),
@@ -96,9 +130,8 @@ impl Player {
                         return;
                     }
                     let _ = tx.send(Ok(shared));
-                    loop {
-                        std::thread::park();
-                    }
+                    // Returns once the Player is dropped; `s` is then dropped too.
+                    let _ = keep_rx.recv();
                 }
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -109,6 +142,7 @@ impl Player {
         Ok(Self {
             shared,
             base: server.trim_end_matches('/').to_string(),
+            _keep_open: keep_tx,
         })
     }
 
@@ -190,6 +224,17 @@ impl Player {
         self.shared.volume.store(v.clamp(0.0, 1.0).to_bits(), SeqCst);
     }
 
+    /// Gain in dB for each of `EQ_BANDS`.
+    pub fn set_equalizer(&self, gains: [f32; 5]) {
+        for (slot, g) in self.shared.eq.iter().zip(gains) {
+            slot.store(g.clamp(-12.0, 12.0).to_bits(), SeqCst);
+        }
+    }
+
+    pub fn set_normalize(&self, on: bool) {
+        self.shared.normalize.store(on, SeqCst);
+    }
+
     pub fn position_secs(&self) -> f64 {
         let sh = &self.shared;
         sh.start_ms.load(SeqCst) as f64 / 1000.0
@@ -222,17 +267,18 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let ch = sh.channels;
+    let mut dsp = Dsp::new(sh.rate, ch);
     device
         .build_output_stream(
             cfg,
-            move |data: &mut [T], _| fill(data, ch, &sh),
+            move |data: &mut [T], _| fill(data, ch, &sh, &mut dsp),
             |e| eprintln!("audio stream error: {e}"),
             None,
         )
         .map_err(|e| format!("build stream: {e}"))
 }
 
-fn fill<T: SizedSample + FromSample<f32>>(data: &mut [T], ch: usize, sh: &Shared) {
+fn fill<T: SizedSample + FromSample<f32>>(data: &mut [T], ch: usize, sh: &Shared, dsp: &mut Dsp) {
     let silence = T::from_sample(0.0f32);
     if !sh.playing.load(SeqCst) {
         data.fill(silence);
@@ -240,12 +286,16 @@ fn fill<T: SizedSample + FromSample<f32>>(data: &mut [T], ch: usize, sh: &Shared
     }
     let vol = f32::from_bits(sh.volume.load(SeqCst));
     let mut got = 0usize;
+    let normalize = sh.normalize.load(SeqCst);
+    dsp.set_gains(std::array::from_fn(|i| {
+        f32::from_bits(sh.eq[i].load(SeqCst))
+    }));
     {
         let mut buf = lock(&sh.buf);
-        for s in data.iter_mut() {
+        for (i, s) in data.iter_mut().enumerate() {
             match buf.pop_front() {
                 Some(v) => {
-                    *s = T::from_sample(v * vol);
+                    *s = T::from_sample(dsp.process(i % ch.max(1), v, normalize) * vol);
                     got += 1;
                 }
                 None => *s = silence,

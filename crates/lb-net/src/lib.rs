@@ -1,6 +1,8 @@
 mod cover;
 pub use cover::{default_cover_dir, sleep_ms, CoverImage};
 pub mod auth;
+mod switch;
+pub use switch::SavedAccount;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -422,6 +424,7 @@ impl Client {
 
     /// Replaces the in-memory session and keeps the keychain in step.
     pub fn set_session(&self, s: Option<Session>) {
+        self.track(&s);
         match &s {
             Some(s) => auth::save_refresh_token(&s.refresh_token),
             None => auth::clear_refresh_token(),

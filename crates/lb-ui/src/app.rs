@@ -17,7 +17,7 @@ use iced::{
     window, Alignment, Background, Border, Color, Element, Font, Length, Padding, Size,
     Subscription, Task, Theme,
 };
-use lb_audio::{Player, Queue, Repeat};
+use lb_audio::{output_devices, Player, Queue, Repeat, EQ_BANDS};
 use lb_core::nav::History;
 use lb_core::route::Route;
 use lb_core::shelf::{self, ShelfPlan};
@@ -80,6 +80,14 @@ enum Msg {
     Back,
     Forward,
     ToggleTheme,
+    ClearArtwork,
+    DownloadMissing,
+    MissingQueued(Result<(), NetError>),
+    ToggleNormalize,
+    EqBand(usize, f32),
+    EqPreset([f32; 5]),
+    SetDevice(Option<String>),
+    RefreshDevices,
     Frame(Instant),
     LavaTick(Instant),
     Resized(Size),
@@ -136,6 +144,11 @@ enum Msg {
     AuthGoogle,
     AuthDone(Result<Option<lb_net::Session>, NetError>),
     SignOut,
+    ToggleAccounts,
+    AddAccount,
+    CancelAddAccount,
+    SwitchAccount(String),
+    Switched(bool),
     ReloadAccount,
     Me(Result<Profile, NetError>),
     // playlists
@@ -153,7 +166,6 @@ enum Msg {
     DownloadsCleared(bool),
     DeletePlaylist(String),
     OpenPlaylist(String),
-    ClosePlaylist,
     PlayPlaylist(String, usize),
     RemoveFromPlaylist(String, String),
     PlaylistOp(Result<(), NetError>),
@@ -163,7 +175,6 @@ enum Msg {
     // featured
     FeaturedLoaded(Result<Vec<RemotePlaylist>, NetError>),
     OpenFeatured(String),
-    CloseFeatured,
     PlayFeatured(String, usize),
     SaveFeatured(String),
     FeaturedSaved(Result<(), NetError>),
@@ -269,6 +280,15 @@ struct Halo {
     last_prefetched_id: Option<String>,
     // account
     signed_in: bool,
+    accounts: Vec<lb_net::SavedAccount>,
+    show_accounts: bool,
+    artwork_note: Option<&'static str>,
+    normalize: bool,
+    eq: [f32; 5],
+    /// `None` follows the system default.
+    device: Option<String>,
+    devices: Vec<String>,
+    device_failed: bool,
     profile: Option<Profile>,
     auth_signup: bool,
     auth_email: String,
@@ -499,6 +519,14 @@ impl Halo {
             pending_prefetch: None,
             last_prefetched_id: None,
             signed_in: false,
+            accounts: Vec::new(),
+            show_accounts: false,
+            artwork_note: None,
+            normalize: false,
+            eq: [0.0; 5],
+            device: None,
+            devices: output_devices(),
+            device_failed: false,
             profile: None,
             auth_signup: false,
             auth_email: String::new(),
@@ -530,6 +558,7 @@ impl Halo {
         };
         // A refresh token in the keychain means we were signed in last time.
         app.signed_in = app.net.session().is_some();
+        app.accounts = app.net.accounts();
         app.apply_prefs();
         let mut boot = vec![app.ping(), app.load_shelves(), app.load_featured()];
         if app.signed_in {
@@ -643,6 +672,8 @@ impl Halo {
         }
         self.net.sign_out();
         self.signed_in = false;
+        self.accounts = self.net.accounts();
+        self.show_accounts = false;
         self.profile = None;
         self.auth_error = Some("Your session expired. Please sign in again.".into());
         if let Some(p) = &self.player {
@@ -653,6 +684,33 @@ impl Halo {
     }
 
     /// Everything that needs a signed-in user.
+    /// Stops playback and drops everything belonging to the current account from the screen.
+    fn leave_account(&mut self) {
+        self.accounts = self.net.accounts();
+        self.show_accounts = false;
+        self.signed_in = false;
+        self.profile = None;
+        self.playlists = PlaylistsState::Loading;
+        self.recent = RecentState::Loading;
+        self.library = LibState::Loading;
+        self.open_playlist = None;
+        self.open_featured = None;
+        self.naming_playlist = false;
+        self.new_playlist.clear();
+        self.picker = None;
+        if let Some(p) = &self.player {
+            p.pause();
+        }
+        self.playing = false;
+        self.current = None;
+        self.queue = Queue::new();
+        self.expanded = false;
+        self.show_queue = false;
+        self.history = History::new(Route::Home);
+        self.auth_password.clear();
+        self.auth_error = None;
+    }
+
     fn account_tasks(&mut self) -> Task<Msg> {
         self.profile = None;
         self.playlists = PlaylistsState::Loading;
@@ -794,6 +852,13 @@ impl Halo {
                 "reduce_motion" => self.reduce_motion = on,
                 "preload" => self.preload = on,
                 "shuffle" => self.shuffle = on,
+                "normalize" => self.normalize = on,
+                "device" => self.device = (!v.is_empty()).then(|| v.to_string()),
+                "eq" => {
+                    for (slot, g) in self.eq.iter_mut().zip(v.split(',')) {
+                        *slot = g.parse::<f32>().unwrap_or(0.0).clamp(-12.0, 12.0);
+                    }
+                }
                 "repeat" => self.repeat = repeat_from(v.parse().unwrap_or(0)),
                 "volume" => self.volume = v.parse::<f32>().unwrap_or(70.0).clamp(0.0, 100.0),
                 "start" => {
@@ -808,15 +873,47 @@ impl Halo {
         }
         self.queue.set_shuffle(self.shuffle);
         self.queue.set_repeat(self.repeat);
+        if self.device.is_some() {
+            self.open_player();
+        }
+        self.apply_audio();
+        self.history = History::new(self.start_route);
+    }
+
+    fn apply_audio(&self) {
         if let Some(p) = &self.player {
             p.set_volume(self.volume / 100.0);
+            p.set_equalizer(self.eq);
+            p.set_normalize(self.normalize);
         }
-        self.history = History::new(self.start_route);
+    }
+
+    /// Moves playback to `self.device`, carrying on from the same spot.
+    fn open_player(&mut self) {
+        let at = self.player.as_ref().map_or(0.0, |p| p.position_secs());
+        match Player::with_device(self.net.base(), self.device.clone()) {
+            Ok(p) => {
+                self.device_failed = false;
+                self.player = Some(p);
+                self.apply_audio();
+                if let (Some(p), Some(song)) = (&self.player, &self.current) {
+                    p.play_url(&format!("/api/stream/{}", song.youtube_id), at);
+                    if !self.playing {
+                        p.pause();
+                    }
+                }
+            }
+            // The old player, if any, keeps going.
+            Err(e) => {
+                eprintln!("audio: {e}");
+                self.device_failed = true;
+            }
+        }
     }
 
     fn prefs_text(&self) -> String {
         format!(
-            "dark={}\nreduce_motion={}\npreload={}\nshuffle={}\nrepeat={}\nvolume={}\nstart={}\n",
+            "dark={}\nreduce_motion={}\npreload={}\nshuffle={}\nrepeat={}\nvolume={}\nstart={}\nnormalize={}\neq={}\ndevice={}\n",
             matches!(self.mode, Mode::Dark) as u8,
             self.reduce_motion as u8,
             self.preload as u8,
@@ -832,6 +929,9 @@ impl Halo {
                 Route::Playlists => "playlists",
                 _ => "home",
             },
+            self.normalize as u8,
+            self.eq.map(|g| g.to_string()).join(","),
+            self.device.as_deref().unwrap_or(""),
         )
     }
 
@@ -888,6 +988,65 @@ impl Halo {
                 if moved {
                     return self.on_enter();
                 }
+            }
+            Msg::ToggleNormalize => {
+                self.normalize = !self.normalize;
+                self.apply_audio();
+            }
+            Msg::EqBand(i, db) => {
+                if let Some(g) = self.eq.get_mut(i) {
+                    *g = db;
+                }
+                self.apply_audio();
+            }
+            Msg::EqPreset(gains) => {
+                self.eq = gains;
+                self.apply_audio();
+            }
+            Msg::SetDevice(name) => {
+                self.device = name;
+                self.open_player();
+            }
+            Msg::RefreshDevices => self.devices = output_devices(),
+            Msg::DownloadMissing => {
+                let LibState::Ready(v) = &self.library else {
+                    return Task::none();
+                };
+                let ids: Vec<String> = v
+                    .iter()
+                    .filter(|l| l.status == DownloadStatus::Error)
+                    .map(|l| l.song.youtube_id.clone())
+                    .collect();
+                let c = self.net.clone();
+                return Task::perform(
+                    async move { c.download_all(ids).await },
+                    Msg::MissingQueued,
+                );
+            }
+            Msg::MissingQueued(r) => {
+                if let Err(e) = r {
+                    if self.session_lost(&e) {
+                        return Task::none();
+                    }
+                    eprintln!("download: {e}");
+                }
+                return self.load_library();
+            }
+            Msg::ClearArtwork => {
+                // Only the files HALO cached; the folder itself stays.
+                let ok = match std::fs::read_dir(lb_net::default_cover_dir()) {
+                    Ok(dir) => dir
+                        .flatten()
+                        .map(|f| f.path())
+                        .filter(|p| p.is_file())
+                        .fold(true, |ok, p| std::fs::remove_file(p).is_ok() && ok),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                };
+                self.artwork_note = Some(if ok {
+                    "Cleared. Covers download again when needed."
+                } else {
+                    "Some files couldn't be removed"
+                });
             }
             Msg::ToggleTheme => {
                 self.mode = match self.mode {
@@ -1083,6 +1242,9 @@ impl Halo {
             Msg::Collapse => {
                 self.expanded = false;
                 self.picker = None;
+                self.show_accounts = false;
+                self.naming_playlist = false;
+                self.new_playlist.clear();
             }
             Msg::JumpTo(pos) => {
                 if let Some(s) = self.queue.jump(pos).cloned() {
@@ -1106,7 +1268,10 @@ impl Halo {
                         .any(|l| l.status == DownloadStatus::Downloading);
                     self.library = LibState::Ready(songs);
                     let mut tasks = vec![self.request_covers(&covers)];
-                    if busy && !self.lib_polling && self.history.current() == Route::Library {
+                    if busy
+                        && !self.lib_polling
+                        && matches!(self.history.current(), Route::Library | Route::Settings)
+                    {
                         self.lib_polling = true;
                         tasks.push(Task::perform(lb_net::sleep_ms(2000), |_| Msg::LibraryPoll));
                     }
@@ -1121,7 +1286,7 @@ impl Halo {
             },
             Msg::LibraryPoll => {
                 self.lib_polling = false;
-                if self.history.current() == Route::Library {
+                if matches!(self.history.current(), Route::Library | Route::Settings) {
                     return self.load_library();
                 }
             }
@@ -1234,25 +1399,28 @@ impl Halo {
             }
             Msg::SignOut => {
                 self.net.sign_out();
-                self.signed_in = false;
-                self.profile = None;
-                self.playlists = PlaylistsState::Loading;
-                self.recent = RecentState::Loading;
-                self.library = LibState::Loading;
-                self.open_playlist = None;
-                self.open_featured = None;
-                self.picker = None;
-                if let Some(p) = &self.player {
-                    p.pause();
+                self.leave_account();
+            }
+            Msg::AddAccount => self.leave_account(),
+            Msg::CancelAddAccount => {
+                self.signed_in = true;
+                return self.account_tasks();
+            }
+            Msg::ToggleAccounts => {
+                self.accounts = self.net.accounts();
+                self.show_accounts = !self.show_accounts;
+            }
+            Msg::SwitchAccount(id) => {
+                self.leave_account();
+                let c = self.net.clone();
+                return Task::perform(async move { c.switch_to(id).await }, Msg::Switched);
+            }
+            Msg::Switched(ok) => {
+                if ok {
+                    self.signed_in = true;
+                    return self.account_tasks();
                 }
-                self.playing = false;
-                self.current = None;
-                self.queue = Queue::new();
-                self.expanded = false;
-                self.show_queue = false;
-                self.history = History::new(Route::Home);
-                self.auth_password.clear();
-                self.auth_error = None;
+                self.auth_error = Some("Couldn't switch. Please sign in again.".into());
             }
             Msg::ReloadAccount => return self.account_tasks(),
             Msg::Me(r) => match r {
@@ -1288,7 +1456,13 @@ impl Halo {
                 }
             },
             Msg::NewPlaylistName(v) => self.new_playlist = v,
-            Msg::ToggleNewPlaylist => self.naming_playlist = !self.naming_playlist,
+            Msg::ToggleNewPlaylist => {
+                self.naming_playlist = !self.naming_playlist;
+                self.new_playlist.clear();
+                if self.naming_playlist {
+                    return iced::widget::operation::focus("new-playlist-name");
+                }
+            }
             Msg::SetDark(dark) => self.mode = if dark { Mode::Dark } else { Mode::Light },
             Msg::ToggleReduceMotion => self.reduce_motion = !self.reduce_motion,
             Msg::TogglePreload => self.preload = !self.preload,
@@ -1347,7 +1521,6 @@ impl Halo {
                 return Task::perform(async move { c.delete_playlist(&id).await }, Msg::PlaylistOp);
             }
             Msg::OpenPlaylist(id) => self.open_playlist = Some(id),
-            Msg::ClosePlaylist => self.open_playlist = None,
             Msg::PlayPlaylist(id, idx) => {
                 let list = match &self.playlists {
                     PlaylistsState::Ready(v) => {
@@ -1413,7 +1586,6 @@ impl Halo {
                     return self.request_covers(&songs);
                 }
             }
-            Msg::CloseFeatured => self.open_featured = None,
             Msg::PlayFeatured(id, idx) => {
                 if let Some(list) = self.featured_by_id(&id).map(|p| p.songs.clone()) {
                     if let Some(song) = list.get(idx).cloned() {
@@ -1646,16 +1818,22 @@ impl Halo {
             self.toolbar(t),
             self.player_layer(t, main_w),
             self.volume_layer(t, main_w),
+            self.playlist_fab(t),
             self.queue_panel(t),
             self.picker_layer(t),
         ]
         .width(Length::Fill)
         .height(Length::Fill);
 
-        container(row![self.sidebar(t), main])
+        let shell = container(row![self.sidebar(t), main])
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(fill_bg(col(t.background)))
+            .style(fill_bg(col(t.background)));
+
+        // Above the whole window, so the sidebar dims with everything else.
+        stack![shell, self.playlist_modal(t), self.accounts_modal(t)]
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 
@@ -1783,6 +1961,22 @@ impl Halo {
             .center_x(Length::Fill),
         );
 
+        for a in &self.accounts {
+            form = form.push(outline_button(
+                t,
+                &format!("Continue as {}", a.email),
+                (!busy).then(|| Msg::SwitchAccount(a.id.clone())),
+            ));
+        }
+        // Still holding a session means we got here through "Add account".
+        if self.net.session().is_some() {
+            form = form.push(outline_button(
+                t,
+                "Cancel",
+                (!busy).then_some(Msg::CancelAddAccount),
+            ));
+        }
+
         let card = container(
             column![container(logo).center_x(Length::Fill), form]
                 .spacing(24)
@@ -1861,38 +2055,9 @@ impl Halo {
             page = page.push(column![section_title(t, "More to explore"), grid].spacing(14));
         }
 
-        let mut top = Row::new()
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .push(section_title(t, "Your playlists"))
-            .push(gap(Length::Fill, Length::Shrink));
-        if self.naming_playlist {
-            top = top
-                .push(
-                    text_input("Playlist name\u{2026}", &self.new_playlist)
-                        .on_input(Msg::NewPlaylistName)
-                        .on_submit(Msg::CreatePlaylist)
-                        .size(14)
-                        .font(body(500))
-                        .padding(pad(9.0, 16.0, 9.0, 16.0))
-                        .width(Length::Fixed(240.0))
-                        .style(field_style(t)),
-                )
-                .push(accent_button(
-                    t,
-                    "Create",
-                    (!self.new_playlist.trim().is_empty()).then_some(Msg::CreatePlaylist),
-                ))
-                .push(outline_button(t, "Cancel", Some(Msg::ToggleNewPlaylist)));
-        } else {
-            top = top.push(outline_button(
-                t,
-                "New playlist",
-                Some(Msg::ToggleNewPlaylist),
-            ));
-        }
-
-        let mut mine = Column::new().spacing(14).push(top);
+        let mut mine = Column::new()
+            .spacing(14)
+            .push(section_title(t, "Your playlists"));
         if list.is_empty() {
             mine = mine.push(
                 text("Make one, then tap + on any song to add it.")
@@ -1909,6 +2074,140 @@ impl Halo {
             mine = mine.push(r);
         }
         page.push(mine).into()
+    }
+
+    /// Floating "New playlist" button on the Playlists page; it opens `playlist_modal`.
+    fn playlist_fab(&self, t: Tokens) -> Element<'_, Msg> {
+        if self.history.current() != Route::Playlists
+            || self.detail_open()
+            || !matches!(self.playlists, PlaylistsState::Ready(_))
+        {
+            return gap(Length::Shrink, Length::Shrink);
+        }
+        let content: Element<'_, Msg> =
+            button(
+                row![
+                    text("+").size(22).font(body(600)).color(Color::BLACK),
+                    text("New playlist")
+                        .size(ty::BODY.size)
+                        .font(body(600))
+                        .color(Color::BLACK),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding(pad(12.0, 22.0, 12.0, 20.0))
+            .style(move |_: &Theme, status: button::Status| {
+                let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if hot {
+                        col(t.accent_bright)
+                    } else {
+                        col(t.accent)
+                    })),
+                    border: Border {
+                        radius: 9999.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .on_press(Msg::ToggleNewPlaylist)
+            .into();
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::End)
+            .padding(pad(0.0, 28.0, PLAYER_H + PLAYER_BOTTOM + 16.0, 0.0))
+            .into()
+    }
+
+    fn accounts_modal(&self, t: Tokens) -> Element<'_, Msg> {
+        if !self.show_accounts {
+            return gap(Length::Shrink, Length::Shrink);
+        }
+        let active = self.net.session().map(|s| s.user.id);
+        let mut list = Column::new().spacing(6).push(
+            text("Accounts")
+                .size(22)
+                .font(display(800))
+                .color(col(t.label)),
+        );
+        for a in &self.accounts {
+            let current = active.as_deref() == Some(a.id.as_str());
+            let label = if current {
+                format!("{} (current)", a.email)
+            } else {
+                a.email.clone()
+            };
+            list = list.push(
+                button(text(label).size(14).font(body(600)).color(col(t.label)))
+                    .width(Length::Fill)
+                    .padding(pad(12.0, 14.0, 12.0, 14.0))
+                    .style(ghost(t))
+                    .on_press_maybe((!current).then(|| Msg::SwitchAccount(a.id.clone()))),
+            );
+        }
+        list = list.push(accent_button(t, "Add account", Some(Msg::AddAccount)));
+        let card = container(list)
+            .width(400)
+            .padding(24)
+            .style(card_style(col(t.background), rgba(t.separator), 20.0));
+
+        iced::widget::opaque(
+            mouse_area(
+                container(mouse_area(card).on_press(Msg::Noop))
+                    .center(Length::Fill)
+                    .style(fill_bg(Color::from_rgba(0.0, 0.0, 0.0, 0.65))),
+            )
+            .on_press(Msg::ToggleAccounts),
+        )
+    }
+
+    /// Centred "New playlist" dialog over a dimmed window; Esc or a click outside closes it.
+    fn playlist_modal(&self, t: Tokens) -> Element<'_, Msg> {
+        if !self.naming_playlist {
+            return gap(Length::Shrink, Length::Shrink);
+        }
+        let ready = !self.new_playlist.trim().is_empty();
+        let card = container(
+            column![
+                text("New playlist")
+                    .size(22)
+                    .font(display(800))
+                    .color(col(t.label)),
+                text_input("Playlist name\u{2026}", &self.new_playlist)
+                    .id("new-playlist-name")
+                    .on_input(Msg::NewPlaylistName)
+                    .on_submit(Msg::CreatePlaylist)
+                    .size(15)
+                    .font(body(500))
+                    .padding(pad(12.0, 16.0, 12.0, 16.0))
+                    .width(Length::Fill)
+                    .style(field_style(t)),
+                row![
+                    gap(Length::Fill, Length::Shrink),
+                    outline_button(t, "Cancel", Some(Msg::ToggleNewPlaylist)),
+                    accent_button(t, "Create", ready.then_some(Msg::CreatePlaylist)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(18),
+        )
+        .width(400)
+        .padding(24)
+        .style(card_style(col(t.background), rgba(t.separator), 20.0));
+
+        iced::widget::opaque(
+            mouse_area(
+                container(mouse_area(card).on_press(Msg::Noop))
+                    .center(Length::Fill)
+                    .style(fill_bg(Color::from_rgba(0.0, 0.0, 0.0, 0.65))),
+            )
+            .on_press(Msg::ToggleNewPlaylist),
+        )
     }
 
     /// Wide banner for the first featured playlist.
@@ -2396,6 +2695,7 @@ impl Halo {
                 avatar,
                 ident,
                 gap(Length::Fill, Length::Shrink),
+                outline_button(t, "Switch account", Some(Msg::ToggleAccounts)),
                 outline_button(t, "Sign out", Some(Msg::SignOut)),
             ]
             .spacing(18)
@@ -2488,9 +2788,104 @@ impl Halo {
             ],
         );
 
-        let (count, bytes) = match &self.library {
-            LibState::Ready(v) => (v.len(), v.iter().map(|l| l.bytes).sum::<u64>()),
-            _ => (0, 0),
+        let preset =
+            |label: &'static str, g: [f32; 5]| (label, self.eq == g, Msg::EqPreset(g));
+        let mut bands = Column::new()
+            .spacing(10)
+            .padding(pad(14.0, 16.0, 14.0, 16.0))
+            .push(
+                text("Equalizer")
+                    .size(ty::BODY.size)
+                    .font(body(600))
+                    .color(col(t.label)),
+            )
+            .push(segmented(
+                t,
+                vec![
+                    preset("Flat", [0.0; 5]),
+                    preset("Bass", [6.0, 3.0, 0.0, 0.0, 0.0]),
+                    preset("Vocal", [-2.0, 0.0, 3.0, 3.0, 0.0]),
+                    preset("Treble", [0.0, 0.0, 0.0, 3.0, 6.0]),
+                ],
+            ));
+        for (i, (hz, gain)) in EQ_BANDS.iter().zip(self.eq).enumerate() {
+            let label = if *hz >= 1000.0 {
+                format!("{} kHz", hz / 1000.0)
+            } else {
+                format!("{hz} Hz")
+            };
+            bands = bands.push(
+                row![
+                    text(label)
+                        .size(ty::CAPTION.size)
+                        .width(Length::Fixed(64.0))
+                        .color(col(t.secondary_label)),
+                    slider(-12.0..=12.0, gain, move |v| Msg::EqBand(i, v))
+                        .step(1.0)
+                        .width(Length::Fill)
+                        .style(accent_slider(t, 4.0)),
+                    text(format!("{gain:+.0} dB"))
+                        .size(ty::CAPTION.size)
+                        .width(Length::Fixed(48.0))
+                        .color(col(t.secondary_label)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        let choice = |label: String, value: Option<String>| -> Element<'_, Msg> {
+            let make = if self.device == value {
+                accent_button
+            } else {
+                outline_button
+            };
+            make(t, &label, Some(Msg::SetDevice(value)))
+        };
+        let mut outputs = Column::new()
+            .spacing(8)
+            .padding(pad(14.0, 16.0, 14.0, 16.0))
+            .push(
+                text(if self.device_failed {
+                    "Output device (couldn't open that one)"
+                } else {
+                    "Output device"
+                })
+                .size(ty::BODY.size)
+                .font(body(600))
+                .color(col(t.label)),
+            )
+            .push(choice("System default".to_string(), None));
+        for name in &self.devices {
+            outputs = outputs.push(choice(name.clone(), Some(name.clone())));
+        }
+        outputs = outputs.push(outline_button(t, "Refresh list", Some(Msg::RefreshDevices)));
+        let audio = panel(
+            t,
+            "Audio",
+            vec![
+                pref(
+                    t,
+                    "Normalize volume",
+                    "Evens out loud and quiet songs",
+                    switch(t, self.normalize, Msg::ToggleNormalize),
+                ),
+                bands.into(),
+                outputs.into(),
+            ],
+        );
+
+        // Saved songs aren't necessarily on disk, so count the two separately.
+        let (count, ready, missing, bytes) = match &self.library {
+            LibState::Ready(v) => {
+                let with = |s| v.iter().filter(|l| l.status == s).count();
+                (
+                    v.len(),
+                    with(DownloadStatus::Ready),
+                    with(DownloadStatus::Error),
+                    v.iter().map(|l| l.bytes).sum::<u64>(),
+                )
+            }
+            _ => (0, 0, 0, 0),
         };
         let summary = if self.clearing {
             "Removing\u{2026}".to_string()
@@ -2498,7 +2893,9 @@ impl Halo {
             "Some songs couldn't be removed".to_string()
         } else {
             match &self.library {
-                LibState::Ready(_) => format!("{count} songs, {}", fmt_bytes(bytes)),
+                LibState::Ready(_) => {
+                    format!("{ready} of {count} saved songs downloaded, {}", fmt_bytes(bytes))
+                }
                 LibState::Loading => "Loading\u{2026}".to_string(),
                 _ => "Couldn't load downloads".to_string(),
             }
@@ -2520,18 +2917,65 @@ impl Halo {
         let downloads = panel(
             t,
             "Downloads",
-            vec![pref(t, "Saved songs", &summary, control)],
+            {
+                let mut rows = vec![pref(t, "Saved songs", &summary, control)];
+                if missing > 0 && !self.clearing {
+                    rows.push(pref(
+                        t,
+                        "Missing files",
+                        "Saved, but not on the server's disk",
+                        outline_button(t, "Download again", Some(Msg::DownloadMissing)),
+                    ));
+                }
+                rows
+            },
+        );
+
+        let storage = panel(
+            t,
+            "Storage",
+            vec![pref(
+                t,
+                "Cached artwork",
+                self.artwork_note.unwrap_or("Album covers saved on this computer"),
+                outline_button(t, "Clear", Some(Msg::ClearArtwork)),
+            )],
+        );
+        let key = |title: &str, keys: &str| {
+            pref(
+                t,
+                title,
+                "",
+                text(keys.to_string())
+                    .size(ty::CALLOUT.size)
+                    .font(body(600))
+                    .color(col(t.secondary_label))
+                    .into(),
+            )
+        };
+        let shortcuts = panel(
+            t,
+            "Keyboard shortcuts",
+            vec![
+                key("Play or pause", "Space"),
+                key("Next or previous song", "Ctrl + Right / Left"),
+                key("Search", "Ctrl + F"),
+                key("Settings", "Ctrl + ,"),
+                key("Light or dark theme", "Ctrl + T"),
+                key("Back or forward", "Alt + Left / Right"),
+                key("Close a popup", "Esc"),
+            ],
         );
 
         let sections: Element<'_, Msg> = if main_w > 960.0 {
             row![
-                column![playback, downloads].spacing(24).width(Length::Fill),
-                column![appearance, general].spacing(24).width(Length::Fill),
+                column![playback, audio, downloads, storage].spacing(24).width(Length::Fill),
+                column![appearance, general, shortcuts].spacing(24).width(Length::Fill),
             ]
             .spacing(24)
             .into()
         } else {
-            column![playback, appearance, general, downloads]
+            column![playback, audio, appearance, general, downloads, storage, shortcuts]
                 .spacing(24)
                 .into()
         };
@@ -2736,31 +3180,40 @@ impl Halo {
         ]
         .spacing(4);
 
-        // Home has its own large search field, so this one only shows elsewhere.
+        // Home and Search have their own large fields.
         let search: Element<'_, Msg> =
             if matches!(self.history.current(), Route::Home | Route::Search) {
                 gap(Length::Shrink, Length::Shrink)
             } else {
-                text_input("Search, then press Enter", &self.query)
-                    .on_input(Msg::SearchInput)
-                    .on_submit(Msg::Go(Route::Search))
-                    .size(13)
-                    .font(body(500))
-                    .padding(pad(7.0, 16.0, 7.0, 16.0))
-                    .width(Length::Fixed(260.0))
-                    .style(field_style(t))
-                    .into()
+                let mut field = row![
+                    icon_btn(
+                        Icon::Search,
+                        col(t.secondary_label),
+                        16.0,
+                        Some(Msg::Go(Route::Search)),
+                        t
+                    ),
+                    text_input("What do you want to play?  (Ctrl+F)", &self.query)
+                        .on_input(Msg::SearchInput)
+                        .on_submit(Msg::Go(Route::Search))
+                        .size(14)
+                        .font(body(500))
+                        .padding(pad(10.0, 18.0, 10.0, 18.0))
+                        .width(Length::Fixed(400.0))
+                        .style(field_style(t)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if !self.query.is_empty() {
+                    field = field.push(
+                        button(text("\u{00D7}").size(18).color(col(t.secondary_label)))
+                            .padding(pad(4.0, 10.0, 4.0, 10.0))
+                            .style(ghost(t))
+                            .on_press(Msg::SearchInput(String::new())),
+                    );
+                }
+                field.into()
             };
-        let theme_btn = icon_btn(
-            match self.mode {
-                Mode::Dark => Icon::Sun,
-                Mode::Light => Icon::Moon,
-            },
-            col(t.label),
-            16.0,
-            Some(Msg::ToggleTheme),
-            t,
-        );
 
         let controls = row![
             caption(rect_glyph(10.0, 1.0, false, t), Msg::Minimize, false, t),
@@ -2777,8 +3230,7 @@ impl Halo {
             nav,
             gap(Length::Fill, Length::Shrink),
             search,
-            theme_btn,
-            gap(Length::Fixed(8.0), Length::Shrink),
+            gap(Length::Fill, Length::Shrink),
             controls,
         ]
         .spacing(4)
@@ -4623,11 +5075,18 @@ fn split_title(name: &str, artist: &str) -> (String, String) {
 }
 
 /// Global shortcuts: Alt+Left / Alt+Right for history, Ctrl/Cmd+F for Search, Esc to collapse.
-fn on_event(event: Event, _status: event::Status, _window: window::Id) -> Option<Msg> {
+fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<Msg> {
     let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
         return None;
     };
+    // Keys a text field already used (typing a space, moving by word) are left alone.
+    let free = status == event::Status::Ignored;
     match key.as_ref() {
+        keyboard::Key::Named(Named::Space) if free => Some(Msg::TogglePlay),
+        keyboard::Key::Named(Named::ArrowRight) if free && modifiers.command() => Some(Msg::Next),
+        keyboard::Key::Named(Named::ArrowLeft) if free && modifiers.command() => Some(Msg::Prev),
+        keyboard::Key::Character(",") if modifiers.command() => Some(Msg::Go(Route::Settings)),
+        keyboard::Key::Character("t") if modifiers.command() => Some(Msg::ToggleTheme),
         keyboard::Key::Named(Named::ArrowLeft) if modifiers.alt() => Some(Msg::Back),
         keyboard::Key::Named(Named::ArrowRight) if modifiers.alt() => Some(Msg::Forward),
         keyboard::Key::Named(Named::Escape) => Some(Msg::Collapse),
