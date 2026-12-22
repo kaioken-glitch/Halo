@@ -26,7 +26,6 @@
 //! both next to the exe.
 
 mod accounts;
-mod featured;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -61,10 +60,8 @@ const RESOLVE_TTL: Duration = Duration::from_secs(60 * 60);
 const AUDIO_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]";
 /// Only one background prefetch at a time, so a burst of requests can't hammer YouTube.
 static PREFETCH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-/// One library download at a time, so "Download all" can't block search and playback.
-static DOWNLOAD_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-// ───────────────────────────── process setup ─────────────────────────────
+// ---------- process setup ----------
 
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
@@ -73,6 +70,8 @@ fn exe_dir() -> Option<PathBuf> {
 /// Release builds have no console, so panics would vanish. Write them next to the exe.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
+        // Hosted (Render etc.): stderr is what shows up in the dashboard.
+        eprintln!("PANIC: {info}");
         if let Some(dir) = exe_dir() {
             let _ = std::fs::write(dir.join("lb-server-crash.log"), format!("{info}"));
         }
@@ -87,13 +86,22 @@ fn load_env() {
     let _ = dotenvy::dotenv();
 }
 
-/// Debug: logs to the console. Release: logs to lb-server.log next to the exe (reset at 5 MB).
+/// Logging target:
+///  - Windows release build (the app has no console): lb-server.log next to the exe (reset at 5 MB).
+///  - Everything else (debug builds, Linux, Docker, Render): stdout, so the host's log viewer sees it.
+/// Set LB_LOG_STDOUT=1 to force stdout on Windows too.
 fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "lb_server=info,tower_http=info".into());
 
-    if cfg!(debug_assertions) {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+    let force_stdout = std::env::var("LB_LOG_STDOUT").map(|v| v == "1").unwrap_or(false);
+    let to_file = cfg!(windows) && !cfg!(debug_assertions) && !force_stdout;
+
+    if !to_file {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .init();
         return;
     }
 
@@ -110,7 +118,10 @@ fn init_logging() {
             .with_ansi(false)
             .with_writer(std::sync::Mutex::new(f))
             .init(),
-        None => tracing_subscriber::fmt().with_env_filter(filter).init(),
+        None => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .init(),
     }
 }
 
@@ -134,7 +145,7 @@ fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("./data"))
 }
 
-// ───────────────────────────── state ─────────────────────────────
+// ---------- state ----------
 
 /// Result of an in-flight stream-cache download: None while running.
 type Done = Option<std::result::Result<PathBuf, String>>;
@@ -154,7 +165,6 @@ struct AppState {
     resolved: Arc<Mutex<HashMap<String, Resolved>>>,
     inflight: Inflight,
     gate: Arc<Semaphore>,
-    featured: Arc<tokio::sync::RwLock<Vec<featured::Featured>>>,
 }
 
 #[derive(Clone)]
@@ -163,7 +173,7 @@ struct Resolved {
     at: Instant,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Track {
     id: String,
@@ -175,7 +185,7 @@ struct Track {
     stream_url: String,
 }
 
-// ───────────────────────────── errors ─────────────────────────────
+// ---------- errors ----------
 
 struct AppError(StatusCode, String);
 
@@ -194,7 +204,7 @@ fn bad(msg: &str) -> AppError {
     AppError(StatusCode::BAD_REQUEST, msg.to_string())
 }
 
-// ───────────────────────────── yt-dlp ─────────────────────────────
+// ---------- yt-dlp ----------
 
 /// Where deno lives: LB_DENO env, then deno.exe next to this exe, then ./deno.exe,
 /// then the winget install, then PATH.
@@ -270,7 +280,7 @@ fn valid_playlist_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-// ───────────────────────────── track helpers ─────────────────────────────
+// ---------- track helpers ----------
 
 fn clean_title(title: &str) -> String {
     const TAGS: [&str; 12] = [
@@ -446,7 +456,7 @@ fn is_single_track(raw_title: &str, channel: &str, secs: u64) -> bool {
     true
 }
 
-// ───────────────────────────── resolve (metadata) ─────────────────────────────
+// ---------- resolve (metadata) ----------
 
 async fn resolve(st: &AppState, id: &str) -> Result<Resolved> {
     if let Some(r) = st.resolved.lock().await.get(id) {
@@ -488,7 +498,7 @@ async fn resolve(st: &AppState, id: &str) -> Result<Resolved> {
     Ok(r)
 }
 
-// ───────────────────────────── file cache ─────────────────────────────
+// ---------- file cache ----------
 
 /// A finished download for `id` in `dir` (yt-dlp renames .part files only when complete).
 async fn find_file(dir: &std::path::Path, id: &str) -> Result<Option<(PathBuf, u64)>> {
@@ -621,7 +631,7 @@ async fn ensure_cached(st: &AppState, id: &str) -> Result<PathBuf> {
     }
 }
 
-// ───────────────────────────── accounts hooks ─────────────────────────────
+// ---------- accounts hooks ----------
 
 #[async_trait]
 impl Downloads for AppState {
@@ -641,7 +651,6 @@ impl Downloads for AppState {
         let st = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
-            let _turn = DOWNLOAD_GATE.acquire().await;
             if let Err(e) = download_to(&st, st.cache_dir.as_path(), &id, 900).await {
                 tracing::warn!("download {id} failed: {e:#}");
             }
@@ -679,7 +688,7 @@ impl Downloads for AppState {
     }
 }
 
-// ───────────────────────────── handlers ─────────────────────────────
+// ---------- handlers ----------
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "lb-server" }))
@@ -691,12 +700,19 @@ struct SearchQuery {
     limit: Option<usize>,
 }
 
-/// Quality-filtered YouTube search, shared by the route and the featured job.
-async fn search_tracks(st: &AppState, query: &str, limit: usize) -> Result<Vec<Track>> {
+async fn search(
+    State(st): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Value>, AppError> {
+    let query = q.q.trim();
+    if query.is_empty() || query.len() > 200 {
+        return Err(bad("q must be 1-200 chars"));
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, 40);
     // over-fetch: the quality filter removes a lot of results
     let spec = format!("ytsearch{}:{}", (limit * 2).min(50), query);
-    let out = run_ytdlp(st, 30, &["--flat-playlist", "-J", "--no-warnings", &spec]).await?;
-    let v: Value = serde_json::from_slice(&out)?;
+    let out = run_ytdlp(&st, 30, &["--flat-playlist", "-J", "--no-warnings", &spec]).await?;
+    let v: Value = serde_json::from_slice(&out).map_err(|e| anyhow!(e))?;
     let results: Vec<Track> = v["entries"]
         .as_array()
         .map(|a| a.as_slice())
@@ -715,19 +731,6 @@ async fn search_tracks(st: &AppState, query: &str, limit: usize) -> Result<Vec<T
         .filter_map(track_from_entry)
         .take(limit)
         .collect();
-    Ok(results)
-}
-
-async fn search(
-    State(st): State<AppState>,
-    Query(q): Query<SearchQuery>,
-) -> Result<Json<Value>, AppError> {
-    let query = q.q.trim();
-    if query.is_empty() || query.len() > 200 {
-        return Err(bad("q must be 1-200 chars"));
-    }
-    let limit = q.limit.unwrap_or(20).clamp(1, 40);
-    let results = search_tracks(&st, query, limit).await?;
     remember(&st, &results);
     Ok(Json(json!({ "results": results })))
 }
@@ -805,7 +808,7 @@ async fn prefetch(
     Ok((StatusCode::ACCEPTED, Json(json!({ "status": "queued" }))))
 }
 
-// ───────────────────────────── main ─────────────────────────────
+// ---------- main ----------
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -838,6 +841,22 @@ async fn main() -> Result<()> {
     let stream_dir = data.join("cache");
     std::fs::create_dir_all(&cache_dir)?;
     std::fs::create_dir_all(&stream_dir)?;
+
+    // Render "Secret Files" are read-only, but yt-dlp writes the cookie jar back after each run.
+    // Work from a writable copy inside the data folder.
+    match std::env::var("LB_COOKIES").ok().filter(|s| !s.is_empty()) {
+        Some(src) => {
+            let dst = data.join("cookies.txt");
+            match std::fs::copy(&src, &dst) {
+                Ok(_) => {
+                    std::env::set_var("LB_COOKIES", &dst);
+                    tracing::info!("yt-dlp cookies: using copy at {}", dst.display());
+                }
+                Err(e) => tracing::warn!("yt-dlp cookies: couldn't copy {src}: {e}"),
+            }
+        }
+        None => tracing::info!("yt-dlp cookies: none configured (LB_COOKIES not set)"),
+    }
     // Leftovers from an interrupted run.
     for dir in [&cache_dir, &stream_dir] {
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -878,15 +897,12 @@ async fn main() -> Result<()> {
         inflight: Arc::new(Mutex::new(HashMap::new())),
         // At most 2 yt-dlp processes at once, to avoid tripping YouTube's rate limits.
         gate: Arc::new(Semaphore::new(2)),
-        featured: Default::default(),
     };
 
     match run_ytdlp(&st, 15, &["--version"]).await {
         Ok(v) => tracing::info!("yt-dlp {}", String::from_utf8_lossy(&v).trim()),
         Err(e) => tracing::error!("yt-dlp not usable: {e:#}"),
     }
-
-    tokio::spawn(featured::run(st.clone(), data.join("featured.json")));
 
     let accounts = AccountsState::new(
         pool,
@@ -902,7 +918,6 @@ async fn main() -> Result<()> {
         .route("/api/stream/:id", get(stream))
         .route("/api/prefetch/:id", post(prefetch))
         .route("/api/playlist/:id", get(playlist))
-        .route("/api/featured", get(featured::list))
         .with_state(st)
         .merge(accounts::routes(accounts))
         .layer(CorsLayer::permissive())

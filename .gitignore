@@ -30,3 +30,7 @@ desktop.ini
 
 data/cache/
 release/
+
+.env
+cookies.txt
+release/
