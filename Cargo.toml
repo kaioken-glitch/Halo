@@ -12,7 +12,7 @@ exclude = ["vendor"]
 
 [workspace.package]
 edition = "2021"
-version = "0.0.1"
+version = "0.1.4"
 license = "MIT"
 
 [workspace.dependencies]
