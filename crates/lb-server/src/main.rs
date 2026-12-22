@@ -26,6 +26,7 @@
 //! both next to the exe.
 
 mod accounts;
+mod featured;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -60,6 +61,8 @@ const RESOLVE_TTL: Duration = Duration::from_secs(60 * 60);
 const AUDIO_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]";
 /// Only one background prefetch at a time, so a burst of requests can't hammer YouTube.
 static PREFETCH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// One library download at a time, so "Download all" can't block search and playback.
+static DOWNLOAD_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 // ───────────────────────────── process setup ─────────────────────────────
 
@@ -151,6 +154,7 @@ struct AppState {
     resolved: Arc<Mutex<HashMap<String, Resolved>>>,
     inflight: Inflight,
     gate: Arc<Semaphore>,
+    featured: Arc<tokio::sync::RwLock<Vec<featured::Featured>>>,
 }
 
 #[derive(Clone)]
@@ -159,7 +163,7 @@ struct Resolved {
     at: Instant,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Track {
     id: String,
@@ -637,6 +641,7 @@ impl Downloads for AppState {
         let st = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
+            let _turn = DOWNLOAD_GATE.acquire().await;
             if let Err(e) = download_to(&st, st.cache_dir.as_path(), &id, 900).await {
                 tracing::warn!("download {id} failed: {e:#}");
             }
@@ -686,19 +691,12 @@ struct SearchQuery {
     limit: Option<usize>,
 }
 
-async fn search(
-    State(st): State<AppState>,
-    Query(q): Query<SearchQuery>,
-) -> Result<Json<Value>, AppError> {
-    let query = q.q.trim();
-    if query.is_empty() || query.len() > 200 {
-        return Err(bad("q must be 1-200 chars"));
-    }
-    let limit = q.limit.unwrap_or(20).clamp(1, 40);
+/// Quality-filtered YouTube search, shared by the route and the featured job.
+async fn search_tracks(st: &AppState, query: &str, limit: usize) -> Result<Vec<Track>> {
     // over-fetch: the quality filter removes a lot of results
     let spec = format!("ytsearch{}:{}", (limit * 2).min(50), query);
-    let out = run_ytdlp(&st, 30, &["--flat-playlist", "-J", "--no-warnings", &spec]).await?;
-    let v: Value = serde_json::from_slice(&out).map_err(|e| anyhow!(e))?;
+    let out = run_ytdlp(st, 30, &["--flat-playlist", "-J", "--no-warnings", &spec]).await?;
+    let v: Value = serde_json::from_slice(&out)?;
     let results: Vec<Track> = v["entries"]
         .as_array()
         .map(|a| a.as_slice())
@@ -717,6 +715,19 @@ async fn search(
         .filter_map(track_from_entry)
         .take(limit)
         .collect();
+    Ok(results)
+}
+
+async fn search(
+    State(st): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Value>, AppError> {
+    let query = q.q.trim();
+    if query.is_empty() || query.len() > 200 {
+        return Err(bad("q must be 1-200 chars"));
+    }
+    let limit = q.limit.unwrap_or(20).clamp(1, 40);
+    let results = search_tracks(&st, query, limit).await?;
     remember(&st, &results);
     Ok(Json(json!({ "results": results })))
 }
@@ -867,12 +878,15 @@ async fn main() -> Result<()> {
         inflight: Arc::new(Mutex::new(HashMap::new())),
         // At most 2 yt-dlp processes at once, to avoid tripping YouTube's rate limits.
         gate: Arc::new(Semaphore::new(2)),
+        featured: Default::default(),
     };
 
     match run_ytdlp(&st, 15, &["--version"]).await {
         Ok(v) => tracing::info!("yt-dlp {}", String::from_utf8_lossy(&v).trim()),
         Err(e) => tracing::error!("yt-dlp not usable: {e:#}"),
     }
+
+    tokio::spawn(featured::run(st.clone(), data.join("featured.json")));
 
     let accounts = AccountsState::new(
         pool,
@@ -888,6 +902,7 @@ async fn main() -> Result<()> {
         .route("/api/stream/:id", get(stream))
         .route("/api/prefetch/:id", post(prefetch))
         .route("/api/playlist/:id", get(playlist))
+        .route("/api/featured", get(featured::list))
         .with_state(st)
         .merge(accounts::routes(accounts))
         .layer(CorsLayer::permissive())

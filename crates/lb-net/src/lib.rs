@@ -588,6 +588,32 @@ impl Client {
         Ok(())
     }
 
+    // ---- featured ----
+
+    /// Generated playlists, the same for everyone.
+    pub async fn featured(&self) -> Result<Vec<RemotePlaylist>, NetError> {
+        let rb = self.inner.http.get(self.url("/api/featured"));
+        let r: PlaylistsResp = self.request(rb).await?;
+        Ok(r.playlists.into_iter().map(RemotePlaylist::from).collect())
+    }
+
+    /// Copy a list of songs into a new playlist of the signed-in user.
+    pub async fn save_playlist(&self, name: &str, songs: &[Song]) -> Result<(), NetError> {
+        let playlist = self.create_playlist(name).await?;
+        for song in songs {
+            self.add_song(&playlist.id, song).await?;
+        }
+        Ok(())
+    }
+
+    /// Queue library downloads; the server works through them one at a time.
+    pub async fn download_all(&self, youtube_ids: Vec<String>) -> Result<(), NetError> {
+        for id in youtube_ids {
+            self.download(&id).await?;
+        }
+        Ok(())
+    }
+
     // ---- music ----
 
     /// Quality-filtered YouTube search.

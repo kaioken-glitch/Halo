@@ -151,6 +151,15 @@ enum Msg {
     OpenPicker(Song),
     ClosePicker,
     AddToPlaylist(String),
+    // featured
+    FeaturedLoaded(Result<Vec<RemotePlaylist>, NetError>),
+    OpenFeatured(String),
+    CloseFeatured,
+    PlayFeatured(String, usize),
+    SaveFeatured(String),
+    FeaturedSaved(Result<(), NetError>),
+    DownloadFeatured(String),
+    FeaturedQueued(Result<(), NetError>),
     // recently played
     RecentLoaded(Result<Vec<Song>, NetError>),
     ClearRecent,
@@ -261,6 +270,9 @@ struct Halo {
     playlists: PlaylistsState,
     open_playlist: Option<String>,
     new_playlist: String,
+    featured: Vec<RemotePlaylist>,
+    open_featured: Option<String>,
+    featured_note: Option<String>,
     picker: Option<Song>,
     recent: RecentState,
     logo_white: image::Handle,
@@ -482,6 +494,9 @@ impl Halo {
             playlists: PlaylistsState::Loading,
             open_playlist: None,
             new_playlist: String::new(),
+            featured: Vec::new(),
+            open_featured: None,
+            featured_note: None,
             picker: None,
             recent: RecentState::Loading,
             logo_white: image::Handle::from_bytes(&include_bytes!("../../../assets/logo-white.png")[..]),
@@ -490,7 +505,7 @@ impl Halo {
         };
         // A refresh token in the keychain means we were signed in last time.
         app.signed_in = app.net.session().is_some();
-        let mut boot = vec![app.ping(), app.load_shelves()];
+        let mut boot = vec![app.ping(), app.load_shelves(), app.load_featured()];
         if app.signed_in {
             boot.push(app.account_tasks());
         }
@@ -1112,6 +1127,7 @@ impl Halo {
                 self.recent = RecentState::Loading;
                 self.library = LibState::Loading;
                 self.open_playlist = None;
+                self.open_featured = None;
                 self.picker = None;
                 if let Some(p) = &self.player {
                     p.pause();
@@ -1232,6 +1248,78 @@ impl Halo {
                     );
                 }
             }
+
+            // ----- featured -----
+            Msg::FeaturedLoaded(r) => match r {
+                Ok(v) => {
+                    let firsts: Vec<Song> =
+                        v.iter().filter_map(|p| p.songs.first().cloned()).collect();
+                    self.featured = v;
+                    return self.request_covers(&firsts);
+                }
+                Err(e) => eprintln!("featured: {e}"),
+            },
+            Msg::OpenFeatured(id) => {
+                let songs = self.featured_by_id(&id).map(|p| p.songs.clone());
+                self.open_featured = Some(id);
+                self.featured_note = None;
+                if let Some(songs) = songs {
+                    return self.request_covers(&songs);
+                }
+            }
+            Msg::CloseFeatured => self.open_featured = None,
+            Msg::PlayFeatured(id, idx) => {
+                if let Some(list) = self.featured_by_id(&id).map(|p| p.songs.clone()) {
+                    if let Some(song) = list.get(idx).cloned() {
+                        self.queue.set(list, idx);
+                        return self.start(song);
+                    }
+                }
+            }
+            Msg::SaveFeatured(id) => {
+                if let Some(pl) = self.featured_by_id(&id).cloned() {
+                    self.featured_note = Some("Saving\u{2026}".into());
+                    let c = self.net.clone();
+                    return Task::perform(
+                        async move { c.save_playlist(&pl.name, &pl.songs).await },
+                        Msg::FeaturedSaved,
+                    );
+                }
+            }
+            Msg::FeaturedSaved(r) => match r {
+                Ok(()) => {
+                    self.featured_note = Some("Saved to your playlists.".into());
+                    return self.load_playlists();
+                }
+                Err(e) => {
+                    if !self.session_lost(&e) {
+                        self.featured_note = Some(format!("Couldn't save: {e}"));
+                    }
+                }
+            },
+            Msg::DownloadFeatured(id) => {
+                if let Some(pl) = self.featured_by_id(&id) {
+                    let ids: Vec<String> = pl.songs.iter().map(|s| s.youtube_id.clone()).collect();
+                    self.featured_note = Some("Adding to downloads\u{2026}".into());
+                    let c = self.net.clone();
+                    return Task::perform(
+                        async move { c.download_all(ids).await },
+                        Msg::FeaturedQueued,
+                    );
+                }
+            }
+            Msg::FeaturedQueued(r) => match r {
+                Ok(()) => {
+                    self.featured_note =
+                        Some("Downloading. Progress shows in your Library.".into());
+                    return self.load_library();
+                }
+                Err(e) => {
+                    if !self.session_lost(&e) {
+                        self.featured_note = Some(format!("Couldn't download: {e}"));
+                    }
+                }
+            },
 
             // ----- recently played -----
             Msg::RecentLoaded(r) => match r {
@@ -1597,6 +1685,14 @@ impl Halo {
             PlaylistsState::Ready(v) => v,
         };
 
+        if let Some(pl) = self
+            .open_featured
+            .as_deref()
+            .and_then(|id| self.featured_by_id(id))
+        {
+            return self.featured_detail(t, main_w, pl);
+        }
+
         if let Some(id) = &self.open_playlist {
             if let Some(pl) = list.iter().find(|x| &x.id == id) {
                 return self.playlist_detail(t, main_w, pl);
@@ -1627,6 +1723,7 @@ impl Halo {
                     "No playlists yet",
                     "Name one above, then tap + on any song to add it.",
                 ),
+                self.browse(t, main_w),
             ]
             .spacing(22)
             .into();
@@ -1641,7 +1738,9 @@ impl Halo {
             }
             grid = grid.push(r);
         }
-        column![head, grid].spacing(22).into()
+        column![head, grid, self.browse(t, main_w)]
+            .spacing(22)
+            .into()
     }
 
     fn playlist_card(&self, t: Tokens, pl: &RemotePlaylist) -> Element<'_, Msg> {
@@ -1746,8 +1845,39 @@ impl Halo {
         ]
         .spacing(10);
 
+        let body_el: Element<'_, Msg> = if n == 0 {
+            text("Empty. Tap + on any song to add it here.")
+                .size(ty::CALLOUT.size)
+                .font(body(400))
+                .color(col(t.secondary_label))
+                .into()
+        } else {
+            self.track_rows(
+                t,
+                &pl.songs,
+                |i| Msg::PlayPlaylist(pl.id.clone(), i),
+                Some(&pl.id),
+            )
+        };
+
+        container(
+            column![back, title, actions, body_el]
+                .spacing(18)
+                .width(Length::Fill),
+        )
+        .width(w)
+        .into()
+    }
+
+    fn track_rows(
+        &self,
+        t: Tokens,
+        songs: &[Song],
+        play: impl Fn(usize) -> Msg,
+        remove_from: Option<&str>,
+    ) -> Element<'_, Msg> {
         let mut rows = Column::new().spacing(4);
-        for (i, s) in pl.songs.iter().enumerate() {
+        for (i, s) in songs.iter().enumerate() {
             let cover: Element<'_, Msg> = match self.covers.get(&s.cover) {
                 Some(Cover::Ready(h)) => image(h.clone())
                     .width(40)
@@ -1804,35 +1934,120 @@ impl Halo {
             .width(Length::Fill)
             .padding(pad(6.0, 10.0, 6.0, 10.0))
             .style(ghost(t))
-            .on_press(Msg::PlayPlaylist(pl.id.clone(), i));
-            let rm = button(
-                text("\u{00D7}")
-                    .size(16)
-                    .color(col(t.tertiary_label)),
-            )
-            .padding(pad(2.0, 10.0, 2.0, 10.0))
-            .style(ghost(t))
-            .on_press(Msg::RemoveFromPlaylist(pl.id.clone(), s.youtube_id.clone()));
-            rows = rows.push(row![main, rm].align_y(Alignment::Center));
+            .on_press(play(i));
+            let mut line = Row::new().align_y(Alignment::Center).push(main);
+            if let Some(id) = remove_from {
+                line = line.push(
+                    button(text("\u{00D7}").size(16).color(col(t.tertiary_label)))
+                        .padding(pad(2.0, 10.0, 2.0, 10.0))
+                        .style(ghost(t))
+                        .on_press(Msg::RemoveFromPlaylist(id.to_string(), s.youtube_id.clone())),
+                );
+            }
+            rows = rows.push(line);
         }
+        rows.into()
+    }
 
-        let body_el: Element<'_, Msg> = if n == 0 {
-            text("Empty. Tap + on any song to add it here.")
-                .size(ty::CALLOUT.size)
-                .font(body(400))
-                .color(col(t.secondary_label))
-                .into()
-        } else {
-            rows.into()
+    // ---------- featured ----------
+
+    fn browse(&self, t: Tokens, main_w: f32) -> Element<'_, Msg> {
+        let heading = text("Browse")
+            .size(18)
+            .font(display(800))
+            .color(col(t.label));
+        if self.featured.is_empty() {
+            return column![
+                heading,
+                text("Playlists are being put together. Check back in a few minutes.")
+                    .size(ty::CALLOUT.size)
+                    .font(body(400))
+                    .color(col(t.secondary_label)),
+            ]
+            .spacing(10)
+            .into();
+        }
+        let mut grid = Column::new().spacing(22);
+        for chunk in self.featured.chunks(grid_cols(main_w)) {
+            let mut r = Row::new().spacing(GUT);
+            for pl in chunk {
+                r = r.push(self.featured_card(t, pl));
+            }
+            grid = grid.push(r);
+        }
+        column![heading, grid].spacing(14).into()
+    }
+
+    fn featured_card(&self, t: Tokens, pl: &RemotePlaylist) -> Element<'_, Msg> {
+        let art: Element<'_, Msg> = match pl.songs.first().and_then(|s| self.covers.get(&s.cover)) {
+            Some(Cover::Ready(h)) => image(h.clone())
+                .width(TILE)
+                .height(TILE)
+                .border_radius(18.0)
+                .into(),
+            _ => container(icons::icon(Icon::Playlist, 36.0, col(t.tertiary_label)))
+                .center(Length::Fixed(TILE))
+                .style(card_style(rgba(t.fill), Color::TRANSPARENT, 18.0))
+                .into(),
         };
+        let meta = column![
+            text(pl.name.clone())
+                .size(13)
+                .font(display(700))
+                .wrapping(Wrapping::None)
+                .color(col(t.label)),
+            text(format!("{} songs", pl.songs.len()))
+                .size(ty::CAPTION.size)
+                .font(body(400))
+                .color(col(t.secondary_label)),
+        ]
+        .spacing(3);
+        button(column![art, container(meta).width(TILE).clip(true)].spacing(10))
+            .padding(0)
+            .style(|_: &Theme, _: button::Status| button::Style::default())
+            .on_press(Msg::OpenFeatured(pl.id.clone()))
+            .into()
+    }
 
-        container(
-            column![back, title, actions, body_el]
-                .spacing(18)
-                .width(Length::Fill),
-        )
-        .width(w)
-        .into()
+    fn featured_detail(&self, t: Tokens, main_w: f32, pl: &RemotePlaylist) -> Element<'_, Msg> {
+        let back = outline_button(t, "Back", Some(Msg::CloseFeatured));
+        let title = text(pl.name.clone())
+            .size(26)
+            .font(display(800))
+            .color(col(t.label));
+        let actions = row![
+            accent_button(t, "Play all", Some(Msg::PlayFeatured(pl.id.clone(), 0))),
+            outline_button(t, "Save", Some(Msg::SaveFeatured(pl.id.clone()))),
+            outline_button(t, "Download all", Some(Msg::DownloadFeatured(pl.id.clone()))),
+        ]
+        .spacing(10);
+        let mut page = column![back, title, actions].spacing(18);
+        if let Some(note) = &self.featured_note {
+            page = page.push(
+                text(note.clone())
+                    .size(ty::CALLOUT.size)
+                    .font(body(500))
+                    .color(col(t.accent_bright)),
+            );
+        }
+        page = page.push(self.track_rows(
+            t,
+            &pl.songs,
+            |i| Msg::PlayFeatured(pl.id.clone(), i),
+            None,
+        ));
+        container(page)
+            .width((main_w - 56.0).clamp(240.0, 760.0))
+            .into()
+    }
+
+    fn featured_by_id(&self, id: &str) -> Option<&RemotePlaylist> {
+        self.featured.iter().find(|p| p.id == id)
+    }
+
+    fn load_featured(&self) -> Task<Msg> {
+        let c = self.net.clone();
+        Task::perform(async move { c.featured().await }, Msg::FeaturedLoaded)
     }
 
     /// "Add to playlist" overlay, opened by the + button on song cards.
@@ -2749,7 +2964,7 @@ impl Halo {
         }
         match self.history.current() {
             Route::Library => self.load_library(),
-            Route::Playlists => self.load_playlists(),
+            Route::Playlists => Task::batch([self.load_playlists(), self.load_featured()]),
             Route::Recent => self.load_recent(),
             _ => Task::none(),
         }
@@ -3025,17 +3240,16 @@ impl Halo {
             Some(s) => (s.name.clone(), s.artist.clone()),
             None => ("Not playing".to_string(), APP_NAME.to_string()),
         };
+        let (name, artist) = split_title(&name, &artist);
         let left = column![
             art,
             container(
                 text(name)
                     .size(24)
                     .font(display(800))
-                    .wrapping(Wrapping::None)
                     .color(col(t.label)),
             )
-            .width(340)
-            .clip(true),
+            .width(340),
             text(artist)
                 .size(14)
                 .font(body(400))
@@ -3993,6 +4207,16 @@ fn retry_row<'a>(t: Tokens, msg: String, retry: Msg) -> Element<'a, Msg> {
     .into()
 }
 
+/// "Lithe & Don Toliver - Song" by "Lithe" -> ("Song", "Lithe & Don Toliver").
+fn split_title(name: &str, artist: &str) -> (String, String) {
+    match name.split_once(" - ") {
+        Some((head, rest)) if head.to_lowercase().contains(&artist.to_lowercase()) => {
+            (rest.to_string(), head.to_string())
+        }
+        _ => (name.to_string(), artist.to_string()),
+    }
+}
+
 /// Global shortcuts: Alt+Left / Alt+Right for history, Ctrl/Cmd+F for Search, Esc to collapse.
 fn on_event(event: Event, _status: event::Status, _window: window::Id) -> Option<Msg> {
     let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
@@ -4028,4 +4252,4 @@ pub fn run() -> iced::Result {
         .subscription(Halo::subscription)
         .theme(Halo::theme)
         .run()
-}
+}
