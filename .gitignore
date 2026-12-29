@@ -34,3 +34,13 @@ release/
 .env
 cookies.txt
 release/
+
+.env
+.env.*
+!.env.example
+cookies.txt
+data/
+release/
+Output/
+target/
+yt-dlp.exe
