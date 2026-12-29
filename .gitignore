@@ -44,3 +44,14 @@ release/
 Output/
 target/
 yt-dlp.exe
+
+.env
+.env.*
+!.env.example
+cookies.txt
+data/
+release/
+Output/
+target/
+yt-dlp.exe
+*.zip

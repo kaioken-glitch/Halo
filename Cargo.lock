@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "halo"
-version = "0.0.1"
+version = "0.1.4"
 dependencies = [
  "dotenvy",
  "iced",
@@ -2692,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "lb-audio"
-version = "0.0.1"
+version = "0.1.4"
 dependencies = [
  "cpal",
  "symphonia",
@@ -2701,15 +2701,15 @@ dependencies = [
 
 [[package]]
 name = "lb-core"
-version = "0.0.1"
+version = "0.1.4"
 
 [[package]]
 name = "lb-design"
-version = "0.0.1"
+version = "0.1.4"
 
 [[package]]
 name = "lb-gfx"
-version = "0.0.1"
+version = "0.1.4"
 dependencies = [
  "bytemuck",
  "iced",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "lb-net"
-version = "0.0.1"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -2758,7 +2758,7 @@ dependencies = [
 
 [[package]]
 name = "lb-ui"
-version = "0.0.1"
+version = "0.1.4"
 dependencies = [
  "iced",
  "lb-audio",
