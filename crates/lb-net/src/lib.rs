@@ -28,7 +28,7 @@ pub fn resolve_server_url() -> String {
             return v.to_string();
         }
     }
-    "http://127.0.0.1:3001".to_string()
+    "https://halo-4wy9.onrender.com".to_string()
 }
 
 /// Cheap-to-clone error so it can travel inside UI messages.
