@@ -1,6 +1,6 @@
 [Setup]
 AppName=Halo
-AppVersion=0.1.4
+AppVersion=0.1.5
 AppPublisher=kaioken-glitch
 DefaultDirName={localappdata}\Programs\Halo
 DefaultGroupName=Halo
@@ -9,7 +9,7 @@ SetupIconFile=assets\halo.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 OutputDir=release
-OutputBaseFilename=Halo-Setup-0.1.4
+OutputBaseFilename=Halo-Setup-0.1.5
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
